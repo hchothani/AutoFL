@@ -46,10 +46,6 @@ class SyncSimulatedClient(fl.client.NumPyClient):
             
         self.set_parameters(parameters)
         self.model.train()
-        for m in self.model.modules():
-            if isinstance(m, (nn.modules.batchnorm._BatchNorm, nn.modules.instancenorm._InstanceNorm)):
-                m.eval()
-        
         optimizer = optim.SGD(self.model.parameters(), lr=self.cfg.client.learning_rate)
         criterion = nn.CrossEntropyLoss()
         
