@@ -12,7 +12,7 @@ Modes
   local     E1  one vehicle trains repeatedly on its own data, no FL
   fedasync  E2  one global model, every upload mixed in whole (FedAsync, alpha=--alpha)
   bank          the framework: RSUServer (base + per-context adapters). Variants via overrides,
-                e.g. context.threshold=10 (force one context), base.mixing_alpha=..., adapters.lora.enabled=false
+                e.g. context.threshold=2 (force one context), base.mixing_alpha=..., adapters.lora.enabled=false
                 --lora-agg product: mix LoRA as the dense product B@A and re-factor by SVD (E4)
 
 Every evaluation reports
@@ -23,7 +23,7 @@ against the phase's chance level (1 / classes in the phase).
 
 Usage
   python scripts/learnability.py --name E3a --mode bank --exp config/experiments/benchmark_24/resnet18_cifar10_5c_iid.yaml \
-      --updates 60 context.threshold=10
+      --updates 60 context.threshold=2
 """
 
 import argparse
@@ -169,10 +169,10 @@ def main():
     ap.add_argument("overrides", nargs="*")
     args = ap.parse_args()
 
-    cfg = load_config("config/config.yaml", args.exp, ["eval.routing=oracle", *args.overrides])
+    cfg = load_config("config/config.yaml", args.exp, ["eval.routing=oracle", "eval.primary=oracle", *args.overrides])
     if cfg.context.threshold == "auto":
-        cfg.context.threshold = 10.0 if args.mode == "bank" else 0.35
-        print("[learnability] context.threshold=auto -> 10.0 (single context); pass a number to change")
+        cfg.context.threshold = 2.0 if args.mode == "bank" else 0.35
+        print("[learnability] context.threshold=auto -> 2.0 (single context); pass a number to change")
     seed_everything(cfg.seed, cfg.deterministic)
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
