@@ -61,7 +61,7 @@ class ContextAwareFedAvg(fl.server.strategy.FedAvg):
         
         return super().aggregate_fit(server_round, results, failures)
 
-def run_sync_simulation(cfg, model_fn, train_loaders, test_loaders, global_test_loaders, device, wandb_enabled):
+def run_sync_simulation(cfg, model_fn, train_loaders, test_loaders, global_test_loaders, device, wandb_enabled, run_dir=None):
     """Pure synchronous FL execution loop using standard Flower logic."""
     num_rounds = cfg.synchronous.num_rounds
     num_clients = cfg.scenario.num_vehicles

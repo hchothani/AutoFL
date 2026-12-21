@@ -8,10 +8,8 @@ import torch.nn as nn
 from typing import Dict, List, Tuple
 import numpy as np
 
-from utils.compression_utils import find_classifier_module
+from core.training import compute_prototype, local_train
 from utils.config import to_plain_dict
-from utils.optim import build_optimizer
-from utils.prototypes import client_transform
 from utils.seeding import derive_seed, seed_everything
 
 class SyncSimulatedClient(fl.client.NumPyClient):
@@ -53,70 +51,11 @@ class SyncSimulatedClient(fl.client.NumPyClient):
             time.sleep(download_delay)
             
         self.set_parameters(parameters)
-        self.model.train()
-        optimizer = build_optimizer(self.model.parameters(), self.optimizer_cfg)
-        criterion = nn.CrossEntropyLoss()
-        
-        total_loss = 0.0
         num_examples = len(active_train_loader.dataset)
-        
-        for _ in range(self.cfg.client.local_epochs):
-            for batch in active_train_loader:
-                if isinstance(batch, dict):
-                    images = batch.get("img", batch.get("x")).to(self.device)
-                    labels = batch.get("label", batch.get("y")).to(self.device)
-                else:
-                    images, labels = batch[0].to(self.device), batch[1].to(self.device)
-
-                optimizer.zero_grad()
-                loss = criterion(self.model(images), labels)
-                loss.backward()
-                optimizer.step()
-                total_loss += loss.item()
-
-        avg_loss = total_loss / max(1, len(active_train_loader) * self.cfg.client.local_epochs)
-
-        self.model.eval() # Lock weights and batch norm
-        
-        feature_sum = None
-        feature_count = 0
-        
-        def feature_hook(module, input, output):
-            nonlocal feature_sum, feature_count
-            # input[0] shape: (batch_size, feature_dim)
-            batch_features = input[0].detach().cpu().numpy()
-            if batch_features.ndim > 2:
-                batch_features = batch_features.reshape(batch_features.shape[0], -1)
-            
-            if feature_sum is None:
-                feature_sum = np.sum(batch_features, axis=0)
-            else:
-                feature_sum += np.sum(batch_features, axis=0)
-            feature_count += batch_features.shape[0]
-
-        # Attach Hook to outermost classifier (guarantees receiving full backbone feature vector)
-        classifier_layer = find_classifier_module(self.model)
-        hook_handle = classifier_layer.register_forward_hook(feature_hook)
-
-        # Single rapid forward pass without gradients
-        try:
-            with torch.no_grad():
-                for batch in active_train_loader:
-                    if isinstance(batch, dict):
-                        images = batch.get("img", batch.get("x")).to(self.device)
-                    elif isinstance(batch, (tuple, list)):
-                        images = batch[0].to(self.device)
-                    else: continue
-                    _ = self.model(images)
-        finally:
-            hook_handle.remove() # Always clean up
-
-        # Calculate perfect centroid with external prototype compression
-        if feature_count > 0:
-            raw_proto = feature_sum / feature_count
-            client_prototype = client_transform(raw_proto, self.compression_cfg).tolist()
-        else:
-            client_prototype = None
+        avg_loss = local_train(self.model, active_train_loader, self.cfg.client.local_epochs,
+                               self.optimizer_cfg, self.device)
+        prototype = compute_prototype(self.model, active_train_loader, self.device, self.compression_cfg)
+        client_prototype = prototype.tolist() if prototype is not None else None
 
         if self.simulate_delay:
             upload_delay = random.uniform(self.min_delay/2.0, self.max_delay /2.0)

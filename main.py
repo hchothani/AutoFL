@@ -144,6 +144,7 @@ def main():
         global_test_loaders=global_test_loaders,
         device=device,
         wandb_enabled=wandb_enabled,
+        run_dir=run_dir,
     )
     if is_async:
         print("\n[Router] Launching Asynchronous Simulation")
