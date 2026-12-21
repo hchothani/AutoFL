@@ -33,6 +33,9 @@ class ContextAwareFedAvg(fl.server.strategy.FedAvg):
 
     def aggregate_fit(self, server_round: int, results: List[Tuple[fl.server.client_proxy.ClientProxy, fl.common.FitRes]], failures: List[Union[Tuple[fl.server.client_proxy.ClientProxy, fl.common.FitRes], BaseException]]) -> Tuple[Optional[fl.common.Parameters], Dict[str, fl.common.Scalar]]:
         print(f"\n--- Round {server_round} Context Analysis ---")
+        # Fixed order (by vehicle id): results arrive in completion order, and both the context
+        # bank and FedAvg's floating-point sum depend on order, which made same-seed runs differ.
+        results = sorted(results, key=lambda r: int(r[1].metrics.get("client_id", 0)))
         for client_proxy, fit_res in results:
             cid = fit_res.metrics.get("client_id")
             proto_str = fit_res.metrics.get("prototype", None)
