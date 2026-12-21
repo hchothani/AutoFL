@@ -61,6 +61,10 @@ class DelayCfg:
 class ClientCfg:
     local_epochs: int = 3
     batch_size: int = 32
+    # frozen: BatchNorm/InstanceNorm layers stay in eval mode during local training (running stats
+    # are not updated by small, phase-skewed local batches; restores c8bab4d behaviour).
+    # train: they update normally.
+    norm_mode: str = "frozen"
     optimizer: OptimizerCfg = field(default_factory=OptimizerCfg)
     delay: DelayCfg = field(default_factory=DelayCfg)
 
@@ -276,6 +280,7 @@ CHOICES: Dict[str, tuple] = {
     "client.optimizer.name": ("sgd",),
     "aggregation.strategy": ("fedasync", "asyncfeded", "unweighted"),
     "scheduler.strategy": ("round_robin", "data_weighted", "loss_weighted"),
+    "client.norm_mode": ("frozen", "train"),
     "eval.routing": ("oracle", "prototype", "both"),
     "eval.primary": ("oracle", "prototype"),
     "wb.mode": ("online", "offline", "disabled"),

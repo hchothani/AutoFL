@@ -53,7 +53,7 @@ class SyncSimulatedClient(fl.client.NumPyClient):
         self.set_parameters(parameters)
         num_examples = len(active_train_loader.dataset)
         avg_loss = local_train(self.model, active_train_loader, self.cfg.client.local_epochs,
-                               self.optimizer_cfg, self.device)
+                               self.optimizer_cfg, self.device, self.cfg.client.norm_mode)
         prototype = compute_prototype(self.model, active_train_loader, self.device, self.compression_cfg)
         client_prototype = prototype.tolist() if prototype is not None else None
 

@@ -44,6 +44,7 @@ class AsyncWorkerActor:
         train_loaders_ref: Any,
         local_epochs: int,
         optimizer_cfg: Dict[str, Any],
+        norm_mode: str,
         delay_cfg: Dict[str, Any],
         compression_cfg: Dict[str, Any],
         seed: int,
@@ -58,6 +59,7 @@ class AsyncWorkerActor:
         )
         self.local_epochs = local_epochs
         self.optimizer_cfg = optimizer_cfg
+        self.norm_mode = norm_mode
         self.simulate_delay = bool(delay_cfg["enabled"])
         self.min_delay = float(delay_cfg["min"])
         self.max_delay = float(delay_cfg["max"])
@@ -73,7 +75,7 @@ class AsyncWorkerActor:
 
         self._delay()  # download
         load_arrays(self.model, parameters_to_ndarrays(params))
-        avg_loss = local_train(self.model, loader, self.local_epochs, self.optimizer_cfg, self.device)
+        avg_loss = local_train(self.model, loader, self.local_epochs, self.optimizer_cfg, self.device, self.norm_mode)
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         prototype = compute_prototype(self.model, loader, self.device, self.compression_cfg)
@@ -252,6 +254,7 @@ def run_async_simulation(
             train_loaders_ref=train_loaders_ref,
             local_epochs=cfg.client.local_epochs,
             optimizer_cfg=to_plain_dict(cfg.client.optimizer),
+            norm_mode=cfg.client.norm_mode,
             delay_cfg=to_plain_dict(cfg.client.delay),
             compression_cfg=comp_dict,
             seed=derive_seed(cfg.seed, 1000 + worker_id),

@@ -31,9 +31,19 @@ def local_train(
     epochs: int,
     optimizer_cfg: Dict[str, Any],
     device: torch.device,
+    norm_mode: str = "train",
 ) -> float:
-    """Plain supervised local training. Returns the mean batch loss."""
+    """Plain supervised local training. Returns the mean batch loss.
+
+    norm_mode="frozen" keeps BatchNorm/InstanceNorm layers in eval mode (running statistics are
+    used, not updated); their affine weights are still trained."""
     model.train()
+    if norm_mode == "frozen":
+        for m in model.modules():
+            if isinstance(m, (torch.nn.modules.batchnorm._BatchNorm, torch.nn.modules.instancenorm._InstanceNorm)):
+                m.eval()
+    elif norm_mode != "train":
+        raise ValueError(f"Unknown norm_mode '{norm_mode}'")
     optimizer = build_optimizer(model.parameters(), optimizer_cfg)
     criterion = torch.nn.CrossEntropyLoss()
 

@@ -197,3 +197,16 @@ def test_upload_distance_stats_separate_merges_from_new_contexts():
     stats = bank.upload_distance_stats()
     assert 0 < stats["merge_dist_mean"] < 0.3 and stats["open_dist_mean"] > 0.3
     assert [new for *_, new in bank.upload_log] == [True, False, True]
+
+
+def test_local_train_norm_mode_freezes_running_stats():
+    from core.training import local_train
+    data = [(torch.randn(8, 3, 8, 8) + 3.0, torch.randint(0, 6, (8,))) for _ in range(3)]
+    for mode, should_change in (("frozen", False), ("train", True)):
+        torch.manual_seed(0)
+        model = TinyBNNet()
+        before = model.bn.running_mean.clone()
+        w_before = model.bn.weight.detach().clone()
+        local_train(model, data, 1, {"name": "sgd", "lr": 0.1}, torch.device("cpu"), mode)
+        assert (not torch.equal(before, model.bn.running_mean)) == should_change, mode
+        assert not torch.equal(w_before, model.bn.weight.detach()), "affine params must still train"
