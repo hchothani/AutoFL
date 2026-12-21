@@ -1,18 +1,5 @@
-"""Strategy registry"""
+"""Server-side aggregation strategies used by the active runners."""
 
-from .latency_strategies import LatencyAwareFedAvg, STRATEGY_REGISTRY
-from .async_fl import (
-    AsynchronousStrategy,
-#    AsyncServer,
-#    AsyncClientManager,
-    AsyncHistory,
-)
+from .async_fl import AsynchronousStrategy, AsyncHistory
 
-__all__ = [
-    "LatencyAwareFedAvg",
-    "STRATEGY_REGISTRY",
-    "AsynchronousStrategy",
-#    "AsyncServer",
-#    "AsyncClientManager",
-    "AsyncHistory",
-]
+__all__ = ["AsynchronousStrategy", "AsyncHistory"]

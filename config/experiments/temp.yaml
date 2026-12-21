@@ -1,9 +1,0 @@
-model:
-  name: simple_cnn
-
-dataset:
-  workload: cifar10
-  split: niid
-
-async:
-  enabled: true
