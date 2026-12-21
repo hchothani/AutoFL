@@ -1,7 +1,7 @@
 # models/__init__.py
 
 SUPPORTED_MODELS = (
-    "simple_cnn", "resnet18", "resnet34", "wide_resnet",
+    "simple_cnn", "resnet18", "resnet18_imagenet", "resnet34", "wide_resnet",
     "mobilenet_v2", "mobilenet_v3_small", "mobilenet_v3_large",
 )
 
@@ -19,6 +19,10 @@ def get_model_class(model_name: str):
         from .resnet import resnet18
         return resnet18
         
+    elif model_name == "resnet18_imagenet":
+        from .resnet_imagenet import resnet18_imagenet
+        return resnet18_imagenet
+
     elif model_name == "resnet34":
         from .resnet import resnet34
         return resnet34
