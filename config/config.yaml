@@ -21,7 +21,7 @@ model:
 client:
   local_epochs: 3
   batch_size: 32
-  norm_mode: frozen     # frozen: BN/IN in eval mode during local training (stats not updated) | train
+  norm_mode: train      # train: BN/IN update normally (working ResNet runs, 6fa2933) | frozen: eval mode during local training
   optimizer:
     name: sgd
     lr: 0.01

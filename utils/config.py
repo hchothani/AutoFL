@@ -61,10 +61,10 @@ class DelayCfg:
 class ClientCfg:
     local_epochs: int = 3
     batch_size: int = 32
-    # frozen: BatchNorm/InstanceNorm layers stay in eval mode during local training (running stats
-    # are not updated by small, phase-skewed local batches; restores c8bab4d behaviour).
-    # train: they update normally.
-    norm_mode: str = "frozen"
+    # train: BatchNorm/InstanceNorm update normally during local training (behaviour of the ResNet
+    # runs that learned, 6fa2933). frozen: they stay in eval mode (c8bab4d); with ResNet-18 the
+    # vehicles then fail to learn even locally (loss stays at ln 2 on 2-class phases).
+    norm_mode: str = "train"
     optimizer: OptimizerCfg = field(default_factory=OptimizerCfg)
     delay: DelayCfg = field(default_factory=DelayCfg)
 

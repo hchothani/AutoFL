@@ -158,7 +158,7 @@ def test_run_name_is_readable_and_pure():
 def test_norm_mode_flag():
     import pytest as _pt
     from utils.config import ConfigError, load_config
-    assert load_config(None, None, []).client.norm_mode == "frozen"
-    assert load_config(None, None, ["client.norm_mode=train"]).client.norm_mode == "train"
+    assert load_config(None, None, []).client.norm_mode == "train"
+    assert load_config(None, None, ["client.norm_mode=frozen"]).client.norm_mode == "frozen"
     with _pt.raises(ConfigError):
         load_config(None, None, ["client.norm_mode=bogus"])
