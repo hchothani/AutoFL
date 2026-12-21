@@ -23,6 +23,8 @@ class ContextBank:
         # Bookkeeping only (never used to make routing decisions):
         self.phase_to_context: Dict[int, Set[int]] = {p: set() for p in range(num_phases)}
         self.assignment_counts: Dict[Tuple[int, int], int] = {}   # (context, phase) -> uploads
+        # (context, phase, distance to nearest bank prototype or None, opened a new context?)
+        self.upload_log: List[Tuple[int, int, Optional[float], bool]] = []
 
     def __len__(self) -> int:
         return len(self.prototypes)
@@ -54,10 +56,23 @@ class ContextBank:
         keys = list(self.prototypes.keys())
         return keys[int(np.argmin([cosine_distance(proto, self.prototypes[k]) for k in keys]))]
 
-    def record(self, context: int, phase: int) -> None:
-        """Logs which training phase an upload assigned to `context` came from."""
+    def record(self, context: int, phase: int, distance: Optional[float] = None, is_new: bool = False) -> None:
+        """Logs which training phase an upload assigned to `context` came from (bookkeeping only)."""
         self.phase_to_context.setdefault(phase, set()).add(context)
         self.assignment_counts[(context, phase)] = self.assignment_counts.get((context, phase), 0) + 1
+        self.upload_log.append((context, phase, distance, is_new))
+
+    def upload_distance_stats(self) -> Dict[str, float]:
+        """Mean distance of merged uploads to their context, and of context-opening uploads to the
+        nearest existing context. The training-side reference for test-vehicle distances."""
+        merged = [d for _, _, d, new in self.upload_log if not new and d is not None]
+        opened = [d for _, _, d, new in self.upload_log if new and d is not None]
+        out = {}
+        if merged:
+            out["merge_dist_mean"] = float(np.mean(merged))
+        if opened:
+            out["open_dist_mean"] = float(np.mean(opened))
+        return out
 
     def assignment_matrix(self) -> Tuple[List[int], np.ndarray]:
         """(context ids, counts[context, phase]) of training uploads."""

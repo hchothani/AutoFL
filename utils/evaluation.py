@@ -138,6 +138,9 @@ class Evaluator:
         if self.vehicle_size < 1:
             raise ValueError("eval.vehicle_size must be >= 1")
 
+        # Per-test-vehicle routing records from the last prototype evaluation (diagnostics only).
+        self.last_routing: List[Dict[str, Any]] = []
+
         state = model.state_dict()
         self.keys = list(state.keys())
         self.dtypes = {k: v.dtype for k, v in state.items()}
@@ -286,6 +289,9 @@ class Evaluator:
         metrics: Dict[str, float] = {}
         routed_hits, routed_scored = 0, 0
         usage = {k: 0 for k in candidates}
+        newest = max(candidates) if candidates[0] is not None else None
+        records: List[Dict[str, Any]] = []
+        best_correct = 0   # accuracy if every vehicle got the single best context in the bank
 
         for p in range(P):
             vid = self.vehicle_of_sample[p]
@@ -305,13 +311,34 @@ class Evaluator:
                     ]
                     k_star = candidates[int(np.argmin(dists))]
                 else:
+                    dists = [float("nan")]
                     k_star = candidates[0]
                 usage[k_star] += 1
                 hits += int(k_star in trained_ctx)
                 mask = vid == v
-                n_correct[p] += int(correct[k_star][p][mask].sum())
+                v_correct = {k: int(correct[k][p][mask].sum()) for k in candidates}
+                n_correct[p] += v_correct[k_star]
                 losses[p] += float(loss[k_star][p][mask].sum())
                 n_total[p] += int(counts[v])
+                best_correct += max(v_correct.values())
+
+                # ── diagnostics (no effect on routing) ──
+                order = np.argsort(dists) if route_by_signature else [0]
+                correct_ds = [dists[candidates.index(c)] for c in trained_ctx if c in candidates] if route_by_signature else []
+                records.append({
+                    "phase": p,
+                    "vehicle": v,
+                    "size": int(counts[v]),
+                    "routed": k_star,
+                    "hit": int(k_star in trained_ctx) if trained_ctx else -1,
+                    "routed_newest": int(k_star == newest),
+                    "dist_routed": float(dists[order[0]]),
+                    "margin": float(dists[order[1]] - dists[order[0]]) if len(order) > 1 else float("nan"),
+                    "dist_correct": float(min(correct_ds)) if correct_ds else float("nan"),
+                    "acc_routed": v_correct[k_star] / counts[v],
+                    "acc_best": max(v_correct.values()) / counts[v],
+                    **{f"dist_ctx{k}": float(dists[i]) for i, k in enumerate(candidates) if route_by_signature},
+                })
 
             # Routing accuracy is only defined for phases the RSU has already trained on.
             if trained_ctx:
@@ -325,4 +352,15 @@ class Evaluator:
         if routed_scored:
             metrics["routing_acc"] = routed_hits / routed_scored
         metrics["contexts_used"] = float(sum(1 for c in usage.values() if c > 0))
+
+        # Diagnostics: where does the routing gap come from?
+        metrics["best_context_accuracy"] = best_correct / max(sum(n_total), 1)
+        metrics["routed_to_newest_frac"] = float(np.mean([r["routed_newest"] for r in records])) if records else 0.0
+        if route_by_signature:
+            seen = [r for r in records if r["hit"] >= 0]
+            metrics["routing_margin_mean"] = float(np.nanmean([r["margin"] for r in records]))
+            metrics["dist_routed_mean"] = float(np.mean([r["dist_routed"] for r in records]))
+            if seen:
+                metrics["dist_correct_mean"] = float(np.nanmean([r["dist_correct"] for r in seen]))
+        self.last_routing = records
         return mean_loss, metrics

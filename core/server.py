@@ -63,7 +63,7 @@ class RSUServer:
                 context, dist, is_new = self.contexts.assign(np.array(json.loads(proto_str), dtype=np.float32))
                 self._log_assignment(vehicle, context, dist, is_new)
                 self.vehicle_context[vehicle] = context
-                self.contexts.record(context, phase)
+                self.contexts.record(context, phase, dist, is_new)
             else:
                 context = self.vehicle_context.get(vehicle, self.adapters.default_context())
 
@@ -108,6 +108,14 @@ class RSUServer:
     def assignment_matrix(self):
         with self.lock:
             return self.contexts.assignment_matrix()
+
+    def upload_distance_stats(self):
+        with self.lock:
+            return self.contexts.upload_distance_stats()
+
+    def upload_log(self):
+        with self.lock:
+            return list(self.contexts.upload_log)
 
     def _log_assignment(self, vehicle: int, context: int, dist: Optional[float], is_new: bool) -> None:
         if not self.verbose:

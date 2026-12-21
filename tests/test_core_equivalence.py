@@ -184,3 +184,16 @@ def test_assignment_matrix_counts_uploads_per_context_and_phase():
     assert contexts == [0, 1]
     assert mat.tolist() == [[2, 1], [0, 1]]
     assert bank.route(b) == 1 and len(bank) == 2  # route never opens contexts
+
+
+def test_upload_distance_stats_separate_merges_from_new_contexts():
+    from core.context_bank import ContextBank
+
+    bank = ContextBank(threshold=0.3, ema=0.9, num_phases=1)
+    a, b = np.eye(3, dtype=np.float32)[0], np.eye(3, dtype=np.float32)[1]
+    for proto in (a, a + 0.1 * b, b):
+        ctx, dist, new = bank.assign(proto)
+        bank.record(ctx, 0, dist, new)
+    stats = bank.upload_distance_stats()
+    assert 0 < stats["merge_dist_mean"] < 0.3 and stats["open_dist_mean"] > 0.3
+    assert [new for *_, new in bank.upload_log] == [True, False, True]
