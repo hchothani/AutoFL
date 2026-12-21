@@ -39,24 +39,14 @@ from flwr.common import (
     parameters_to_ndarrays,
 )
 from algorithms.async_fl import AsynchronousStrategy, AsyncHistory
-from utils.compression_utils import (
-    compress_prototype,
-    find_classifier_module,
-    partition_model_indices,
-)
+from utils.compression_utils import find_classifier_module, partition_model_indices
+from utils.prototypes import client_transform, cosine_distance as calculate_cosine_distance
+from utils.evaluation import BankSnapshot, CLTracker, Evaluator
 
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Utility helpers  
 # ──────────────────────────────────────────────────────────────────────────────
-
-def calculate_cosine_distance(vec_a: np.ndarray, vec_b: np.ndarray) -> float:
-    """Returns 1 - cosine_similarity.  Returns 1.0 (max distance) for zero vectors."""
-    norm_a, norm_b = np.linalg.norm(vec_a), np.linalg.norm(vec_b)
-    if norm_a == 0 or norm_b == 0:
-        return 1.0
-    sim = np.dot(vec_a, vec_b) / (norm_a * norm_b)
-    return 1.0 - float(np.clip(sim, -1.0, 1.0))
 
 def split_arrays(
     flat_arrays: List[np.ndarray],
@@ -217,17 +207,7 @@ class AsyncWorkerActor:
 
         if feature_count > 0:
             raw_proto = feature_sum / feature_count
-            comp_cfg = self.compression_cfg or {}
-            if hasattr(comp_cfg, "get") and comp_cfg.get("enabled", True):
-                compressed_proto = compress_prototype(
-                    raw_proto,
-                    target_dim=comp_cfg.get("target_dim", 84),
-                    centering=comp_cfg.get("centering", True),
-                    seed=comp_cfg.get("seed", 42),
-                )
-                client_prototype = compressed_proto.tolist()
-            else:
-                client_prototype = raw_proto.tolist()
+            client_prototype = client_transform(raw_proto, self.compression_cfg).tolist()
         else:
             client_prototype = None
 
@@ -314,122 +294,6 @@ def get_next_client(strategy: str, registry: dict, available_clients: list, temp
         return selected
         
     return available_clients.pop(0)
-
-# ──────────────────────────────────────────────────────────────────────────────
-# Global model evaluation (Fast evaluation with device pre-loading & logit norm)
-# ──────────────────────────────────────────────────────────────────────────────
-
-def evaluate_global_model(
-    model: torch.nn.Module,
-    phase_params_dict: Dict[int, List[List[np.ndarray]]], 
-    test_loaders: List[DataLoader],
-    device: torch.device,
-) -> tuple:
-    """
-    Evaluates the global model across continual learning phases.
-    Pre-builds device state_dicts ONCE per phase outside the batch loop for 10x-50x speedup.
-    If a phase has multiple contexts, normalizes logits and averages them (Ensemble Inference).
-    """
-    original_state = {k: v.clone() for k, v in model.state_dict().items()}
-    template_keys = list(original_state.keys())
-    model.eval()
-    criterion = torch.nn.CrossEntropyLoss()
-
-    total_phases_loss = 0.0
-    total_correct = 0
-    total_total = 0
-    metrics_dict: Dict[str, float] = {}
-
-    try:
-        for phase_idx, phase_loader in enumerate(test_loaders):
-            ensemble_params = phase_params_dict.get(phase_idx)
-            if not ensemble_params:
-                latest_idx = max(phase_params_dict.keys())
-                ensemble_params = phase_params_dict[latest_idx]
-
-            # Pre-build device state_dicts ONCE per phase outside the batch loop,
-            # preserving exact tensor dtypes (prevents integer buffer corruption).
-            prepared_states = [
-                {
-                    key: torch.as_tensor(param, dtype=original_state[key].dtype, device=device)
-                    for key, param in zip(template_keys, params)
-                }
-                for params in ensemble_params
-            ]
-
-            phase_loss, correct, total = 0.0, 0, 0
-            with torch.no_grad():
-                if len(prepared_states) == 1:
-                    model.load_state_dict(prepared_states[0])
-                    for batch in phase_loader:
-                        if isinstance(batch, dict):
-                            images = batch.get("img", batch.get("x")).to(device)
-                            labels = batch.get("label", batch.get("y")).to(device)
-                        elif isinstance(batch, (tuple, list)):
-                            images, labels = batch[0].to(device), batch[1].to(device)
-                        else:
-                            continue
-
-                        outputs = model(images)
-                        loss = criterion(outputs, labels)
-                        phase_loss += loss.item() * labels.size(0)
-                        _, predicted = outputs.max(1)
-                        total += labels.size(0)
-                        correct += predicted.eq(labels).sum().item()
-                else:
-                    all_batch_labels = []
-                    accumulated_logits = []
-
-                    for state_idx, state_dict in enumerate(prepared_states):
-                        model.load_state_dict(state_dict)
-                        for batch_idx, batch in enumerate(phase_loader):
-                            if isinstance(batch, dict):
-                                images = batch.get("img", batch.get("x")).to(device)
-                                labels = batch.get("label", batch.get("y")).to(device)
-                            elif isinstance(batch, (tuple, list)):
-                                images, labels = batch[0].to(device), batch[1].to(device)
-                            else:
-                                continue
-
-                            if state_idx == 0:
-                                all_batch_labels.append(labels)
-
-                            outputs = model(images)
-                            out_norm = torch.norm(outputs, p=2, dim=1, keepdim=True)
-                            norm_logits = outputs / torch.clamp(out_norm, min=1e-8)
-
-                            if state_idx == 0:
-                                accumulated_logits.append(norm_logits)
-                            else:
-                                accumulated_logits[batch_idx] += norm_logits
-
-                    num_models = len(prepared_states)
-                    for batch_idx, labels in enumerate(all_batch_labels):
-                        ensemble_logits = accumulated_logits[batch_idx] / num_models
-                        loss = criterion(ensemble_logits, labels)
-                        phase_loss += loss.item() * labels.size(0)
-                        _, predicted = ensemble_logits.max(1)
-                        total += labels.size(0)
-                        correct += predicted.eq(labels).sum().item()
-
-                    del accumulated_logits, all_batch_labels
-
-            total_total += total
-            total_correct += correct
-            phase_accuracy = correct / max(total, 1)
-            total_phases_loss += phase_loss / max(total, 1)
-            metrics_dict[f"phase_{phase_idx}_accuracy"] = phase_accuracy
-
-    finally:
-        model.load_state_dict(original_state)
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-
-    total_loss = total_phases_loss / max(len(test_loaders), 1)
-    total_accuracy = total_correct / max(total_total, 1)
-    metrics_dict["accuracy"] = total_accuracy
-    return total_loss, metrics_dict
-
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Main simulation entrypoint
@@ -522,30 +386,59 @@ def run_async_simulation(
     history = AsyncHistory()
     param_lock = Lock()
 
-    # ── CL metric trackers ────────────────────────────────────────────────────
-    phase_max_accs     = [0.0] * num_phases
-    seen_phases: set   = set()
     current_global_phase = 0
 
-    # ── Initial evaluation ────────────────────────────────────────────────────
-    if use_lora:
-        _initial_combined = combine_arrays(
-            init_base, init_lora, base_indices, lora_indices, total_param_len
-        )
-        initial_params_dict = {p_idx: [_initial_combined] for p_idx in range(num_phases)}
-    else:
-        initial_params_dict = {p_idx: [global_params] for p_idx in range(num_phases)}
+    # ── Evaluator (oracle and/or prototype routing, see utils/evaluation.py) ──
+    raw_eval = cfg.get("eval", {})
+    eval_dict = OmegaConf.to_container(raw_eval, resolve=True) if OmegaConf.is_config(raw_eval) else dict(raw_eval or {})
+    evaluator = Evaluator(global_model, global_test_loaders, device, eval_dict, comp_dict)
+    cl_trackers = {mode: CLTracker(num_phases) for mode in evaluator.modes}
+    print(f"[Eval] Routing modes: {evaluator.modes} | primary: {evaluator.primary} "
+          f"| test vehicle size: {evaluator.vehicle_size}")
 
-    initial_loss, initial_metrics = evaluate_global_model(
-        global_model, initial_params_dict, global_test_loaders, device
-    )
-    initial_phase_acc = [initial_metrics[f"phase_{i}_accuracy"] for i in range(num_phases)]
+    def take_snapshot() -> BankSnapshot:
+        """Copy of the RSU state; call with param_lock held."""
+        return BankSnapshot(
+            base=parameters_to_ndarrays(global_base_params),
+            adapters={c: parameters_to_ndarrays(a) for c, a in context_adapters.items()},
+            prototypes={c: p.copy() for c, p in server_context_prototypes.items()},
+            phase_to_context={p: set(s) for p, s in phase_to_context.items()},
+            base_idx=base_indices,
+            lora_idx=lora_indices,
+            total_len=total_param_len,
+        )
+
+    def flatten_results(results, phase_for_cl: Optional[int]) -> Tuple[float, float, Dict[str, float]]:
+        """Adds CL metrics per mode and flattens to W&B keys.
+
+        The primary mode is logged under the legacy keys (async/accuracy, async/phase_i_accuracy, ...)
+        so existing dashboards keep working; every mode is also logged under async/<mode>/...
+        """
+        out: Dict[str, float] = {}
+        for mode, (m_loss, m_metrics) in results.items():
+            m_metrics = dict(m_metrics)
+            phase_accs = [m_metrics[f"phase_{i}_accuracy"] for i in range(num_phases)]
+            if phase_for_cl is None:
+                cl_trackers[mode].set_initial(phase_accs)
+            else:
+                m_metrics.update(cl_trackers[mode].update(phase_for_cl, phase_accs))
+            out[f"async/{mode}/loss"] = m_loss
+            for k, v in m_metrics.items():
+                out[f"async/{mode}/{k}"] = v
+            if mode == evaluator.primary:
+                out["async/loss"] = m_loss
+                for k, v in m_metrics.items():
+                    out[f"async/{k}"] = v
+        return out["async/loss"], out["async/accuracy"], out
+
+    # ── Initial evaluation ────────────────────────────────────────────────────
+    with param_lock:
+        initial_snap = take_snapshot()
+    _, _, initial_log = flatten_results(evaluator.evaluate(initial_snap), phase_for_cl=None)
+    del initial_snap
 
     if wandb_enabled:
-        log_dict = {"async/loss": initial_loss, "async/updates": 0, "async/elapsed_time": 0.0}
-        for k, v in initial_metrics.items():
-            log_dict[f"async/{k}"] = v
-        wandb.log(log_dict, step=0)
+        wandb.log({**initial_log, "async/updates": 0, "async/elapsed_time": 0.0}, step=0)
 
     start_time   = time.time()
     end_time     = start_time + total_train_time
@@ -772,91 +665,35 @@ def run_async_simulation(
             eval_counter += 1
             
             with param_lock:
-                eval_params_dict: Dict[int, List[List[np.ndarray]]] = {}
-                if use_lora:
-                    for p_idx in range(num_phases):
-                        active_contexts = phase_to_context.get(p_idx, set())
-                        if not active_contexts:
-                            active_contexts = {max(context_adapters.keys()) if context_adapters else 0}
-                            
-                        fused_models_for_phase = []
-                        for ctx in active_contexts:
-                            adapter_idx = ctx if ctx in context_adapters else max(context_adapters.keys())
-                            combined_eval = combine_arrays(
-                                parameters_to_ndarrays(global_base_params),
-                                parameters_to_ndarrays(context_adapters[adapter_idx]),
-                                base_indices, lora_indices, total_param_len,
-                            )
-                            fused_models_for_phase.append(combined_eval)
-                            
-                        eval_params_dict[p_idx] = fused_models_for_phase
-                else:
-                    for p_idx in range(num_phases):
-                        eval_params_dict[p_idx] = [parameters_to_ndarrays(global_base_params)]
+                snap = take_snapshot()
 
             eval_start_ts = time.time()
-            loss, metrics_dict = evaluate_global_model(
-                global_model, eval_params_dict, global_test_loaders, device
-            )
-            del eval_params_dict
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            results = evaluator.evaluate(snap)
+            del snap
             eval_overhead = time.time() - eval_start_ts
             start_time += eval_overhead
             end_time += eval_overhead
 
-            # ── CL metrics ────────────────────────────────────────────────────
-            phase_accuracies = [metrics_dict[f"phase_{i}_accuracy"] for i in range(num_phases)]
-            seen_phases.add(current_global_phase)
-            phase_max_accs[current_global_phase] = max(
-                phase_max_accs[current_global_phase],
-                phase_accuracies[current_global_phase],
+            loss, acc, log_dict = flatten_results(results, phase_for_cl=current_global_phase)
+            mode_summary = " | ".join(
+                f"{m}: acc {log_dict[f'async/{m}/accuracy']:.4f}"
+                + (f", routing {log_dict[f'async/{m}/routing_acc']:.2f}" if f"async/{m}/routing_acc" in log_dict else "")
+                for m in evaluator.modes
             )
-
-            bwt, fwt = 0.0, 0.0
-            if current_global_phase > 0:
-                bwt = (
-                    sum(
-                        phase_accuracies[p] - phase_max_accs[p]
-                        for p in range(current_global_phase)
-                    )
-                    / current_global_phase
-                )
-            if current_global_phase < num_phases - 1:
-                remaining = num_phases - current_global_phase - 1
-                fwt = (
-                    sum(
-                        phase_accuracies[p] - initial_phase_acc[p]
-                        for p in range(current_global_phase + 1, num_phases)
-                    )
-                    / remaining
-                )
-            avg_seen_acc = sum(phase_accuracies[p] for p in seen_phases) / len(seen_phases)
-
-            metrics_dict["bwt"]          = bwt
-            metrics_dict["fwt"]          = fwt
-            metrics_dict["avg_seen_acc"] = avg_seen_acc
-
-            acc = metrics_dict.pop("accuracy")
             print(
                 f"\n[t={time.time() - start_time:.1f}s] Evaluation {eval_counter} (eval took {eval_overhead:.1f}s): "
-                f"Loss: {loss:.4f}, Accuracy: {acc:.4f}, "
-                f"BWT: {bwt:.4f}, FWT: {fwt:.4f} | Active Contexts: {len(server_context_prototypes)}"
+                f"[{evaluator.primary}] Loss: {loss:.4f}, Accuracy: {acc:.4f}, "
+                f"BWT: {log_dict['async/bwt']:.4f}, FWT: {log_dict['async/fwt']:.4f} "
+                f"| Active Contexts: {len(server_context_prototypes)}\n  [Eval] {mode_summary}"
             )
             print(f"  [Scheduler Health] {len(unique_vehicles_trained)} out of {num_clients} total vehicles have participated so far.\n")
 
             if wandb_enabled:
-                log_dict = {
-                    "async/loss":           loss,
-                    "async/accuracy":       acc,
+                log_dict.update({
                     "async/updates":        update_count,
                     "async/elapsed_time":   time.time() - start_time,
                     "async/total_contexts": len(server_context_prototypes),
-                }
-                if cl_enabled:
-                    for k, v in metrics_dict.items():
-                        if k != "accuracy":
-                            log_dict[f"async/{k}"] = v
+                })
                 wandb.log(log_dict, step=eval_counter)
 
             last_eval_time = time.time()
@@ -867,37 +704,21 @@ def run_async_simulation(
     ray.shutdown()
 
     # ── Final evaluation ───────────────────────────────────────────────────────
-    final_params_dict: Dict[int, List[List[np.ndarray]]] = {}
     with param_lock:
-        if use_lora:
-            for p_idx in range(num_phases):
-                active_contexts = phase_to_context.get(p_idx, set())
-                if not active_contexts:
-                    active_contexts = {max(context_adapters.keys()) if context_adapters else 0}
-                    
-                fused_models_for_phase = []
-                for ctx in active_contexts:
-                    adapter_idx = ctx if ctx in context_adapters else max(context_adapters.keys())
-                    combined_eval = combine_arrays(
-                        parameters_to_ndarrays(global_base_params),
-                        parameters_to_ndarrays(context_adapters[adapter_idx]),
-                        base_indices, lora_indices, total_param_len,
-                    )
-                    fused_models_for_phase.append(combined_eval)
-                    
-                final_params_dict[p_idx] = fused_models_for_phase
-        else:
-            for p_idx in range(num_phases):
-                final_params_dict[p_idx] = [parameters_to_ndarrays(global_base_params)]
+        final_snap = take_snapshot()
+    final_results = evaluator.evaluate(final_snap)
+    final_loss, final_metrics = final_results[evaluator.primary]
 
-    final_loss, final_metrics = evaluate_global_model(
-        global_model, final_params_dict, global_test_loaders, device
-    )
-
-    return {
+    out = {
         "final_loss":     final_loss,
         "final_accuracy": final_metrics.get("accuracy"),
         "total_updates":  update_count,
         "elapsed_time":   time.time() - start_time,
         "total_contexts": len(server_context_prototypes),
+        "eval_primary":   evaluator.primary,
     }
+    for mode, (m_loss, m_metrics) in final_results.items():
+        out[f"final_{mode}_accuracy"] = m_metrics.get("accuracy")
+        if "routing_acc" in m_metrics:
+            out[f"final_{mode}_routing_acc"] = m_metrics["routing_acc"]
+    return out

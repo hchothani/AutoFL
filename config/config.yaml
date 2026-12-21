@@ -49,6 +49,19 @@ lora:
     - "classifier"
     - "Conv2d"
 
+# Evaluation: how test data is matched to a context adapter (see utils/evaluation.py)
+#   oracle    - phase p's test set uses the contexts phase-p training vehicles were routed to
+#               (needs ground-truth phase labels; task-aware upper bound)
+#   prototype - test set is cut into unlabeled "test vehicles"; each is routed to the nearest
+#               context by prototype, exactly like an arriving vehicle (deployment-faithful)
+#   both      - run both; `primary` feeds async/accuracy, async/bwt, ... (all modes are also
+#               logged under async/<mode>/...)
+eval:
+  routing: both
+  primary: prototype
+  vehicle_size: 200      # unlabeled samples per test vehicle (prototype routing)
+  seed: 42               # fixed assignment of test samples to test vehicles
+
 dataset:
   workload: cifar10
   split: iid

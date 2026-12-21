@@ -195,7 +195,13 @@ def main():
         "final_accuracy": float(results["final_accuracy"]),
         "total_updates" : int(results["total_updates"]),
         "elapsed_time": float(results["elapsed_time"])
-    }        
+    }
+    # Per-routing-mode results from the async evaluator (oracle / prototype)
+    for key, value in results.items():
+        if key.startswith("final_") and key not in safe_results and value is not None:
+            safe_results[key] = float(value)
+    if "eval_primary" in results:
+        safe_results["eval_primary"] = str(results["eval_primary"])
     
     results_path = run_dir / f"{mode_suffix}_results.yaml"
     with open(results_path, "w") as f:
