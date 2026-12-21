@@ -1,15 +1,15 @@
-# AutoFL runtime dependencies.
-# UNPINNED: versions have not been recorded yet. Pin these from `pip freeze` on the GPU machine
-# before running paper experiments (reproducibility).
-torch
-torchvision
-flwr[simulation]   # uses fl.simulation.start_simulation (legacy Flower simulation API)
-ray
-peft
-omegaconf
-wandb
-numpy
-pandas
+# AutoFL runtime dependencies, pinned to the `autofl_v2` conda env on miramar1 (Python 3.13.2,
+# CUDA 12.4 wheels). Install torch/torchvision from the matching CUDA index, e.g.
+#   pip install torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cu124
+torch==2.6.0
+torchvision==0.21.0
+flwr[simulation]==1.29.0   # uses fl.simulation.start_simulation (legacy Flower simulation API)
+ray==2.51.1
+peft==0.19.1
+omegaconf==2.3.0
+wandb==0.26.0
+numpy==2.4.4
+pandas==3.0.2
 
 # tests
-pytest
+pytest==9.0.3

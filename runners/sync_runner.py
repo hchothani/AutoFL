@@ -12,6 +12,7 @@ import torch
 import wandb
 
 from clients.sync_client import SyncSimulatedClient
+from utils.seeding import derive_seed, seed_everything
 
 def calculate_cosine_distance(vec_a: np.ndarray, vec_b: np.ndarray) -> float:
     norm_a, norm_b = np.linalg.norm(vec_a), np.linalg.norm(vec_b)
@@ -164,7 +165,17 @@ def run_sync_simulation(cfg, model_fn, train_loaders, test_loaders, global_test_
         return {"current_phase": current_phase, "server_round": server_round}
 
     # 2. Strategy Initialization
+    # Initial global model built on the server from the run seed. Without this, Flower asks a
+    # random client for its parameters, and that client's model was initialised unseeded.
+    seed_everything(derive_seed(cfg.seed, 3000), cfg.deterministic)
+    init_model = model_fn()
+    initial_parameters = fl.common.ndarrays_to_parameters(
+        [v.detach().cpu().numpy() for v in init_model.state_dict().values()]
+    )
+    del init_model
+
     strategy = ContextAwareFedAvg(
+        initial_parameters=initial_parameters,
         fraction_fit=cfg.synchronous.fraction_fit,
         min_fit_clients=cfg.synchronous.min_fit or num_clients,
         min_available_clients=num_clients,
