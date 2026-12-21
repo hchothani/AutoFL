@@ -163,42 +163,19 @@ def resolve_context_threshold(
     device: Optional[Any] = None
 ) -> float:
     """
-    Resolves the context distance threshold:
-    - STRICT REQUIREMENT: The theoretical formula is ONLY used
-      IF the model is SimpleCNN AND context.threshold is explicitly set to 'auto'.
-    - For any other model (ResNet-18, MobileNetV2, etc.) or if a numerical threshold
-      is specified, the formula is bypassed and the configured threshold is preserved.
+    Resolves the context distance threshold in place (cfg.context.threshold becomes a float):
+    - 'auto'  -> universal regression formula (any model)
+    - number  -> used as is
     """
-    model_name = str(cfg.get("model", {}).get("name", "")).lower()
-    workload = str(cfg.get("dataset", {}).get("workload", "")).lower()
-    num_classes = int(cfg.dataset.get("num_classes", 10))
-    in_channels = int(cfg.dataset.get("in_channels", 3))
-    cl_enabled = cfg.get("cl", {}).get("enabled", False)
-    num_phases = int(cfg.get("cl", {}).get("num_experiences", 1)) if cl_enabled else 1
+    model_name = str(cfg.model.name).lower()
+    workload = str(cfg.scenario.workload).lower()
+    num_classes = int(cfg.runtime.num_classes)
+    in_channels = int(cfg.runtime.in_channels)
+    num_phases = int(cfg.scenario.num_phases)
 
-    raw_threshold = cfg.get("context", {}).get("threshold", 0.35)
-
-    # 1. Check if model is SimpleCNN
-    is_simple_cnn = (model_name.replace("_", "") == "simplecnn")
-
-    # 2. Check if threshold is explicitly requested as 'auto'
-    is_auto_string = isinstance(raw_threshold, str) and raw_threshold.strip().lower() == "auto"
-    is_auto_flag = bool(cfg.get("context", {}).get("auto_threshold", False))
-
-    # 3. Check for explicit numeric overrides via CLI arguments
-    has_cli_numeric_override = False
-    for arg in sys.argv:
-        if arg.startswith("context.threshold="):
-            val = arg.split("=", 1)[1].strip().lower()
-            if val != "auto":
-                has_cli_numeric_override = True
-        elif arg == "--thresholds":
-            has_cli_numeric_override = True
-
-    is_auto_requested = (is_auto_string or is_auto_flag) and not has_cli_numeric_override
-
-    # Resolves auto threshold across all models (SimpleCNN, ResNet18, MobileNet, etc.)
-    should_apply_formula = is_auto_requested
+    # cfg.context.threshold is either the string "auto" or a float (validated in utils/config.py)
+    raw_threshold = cfg.context.threshold
+    should_apply_formula = isinstance(raw_threshold, str) and raw_threshold.strip().lower() == "auto"
 
     if should_apply_formula:
         res = compute_direct_regression_threshold(
@@ -220,11 +197,7 @@ def resolve_context_threshold(
         cfg.context.threshold = tau_star
         return tau_star
 
-    # Explicit numerical threshold used when threshold is not 'auto':
-    try:
-        final_tau = float(raw_threshold)
-    except (ValueError, TypeError):
-        final_tau = 0.35
+    final_tau = float(raw_threshold)
 
     print(f"[Threshold] Explicit numeric threshold used for '{model_name}': context.threshold = {final_tau:.2f}")
     cfg.context.threshold = final_tau

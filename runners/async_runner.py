@@ -4,8 +4,8 @@ async_runner.py  —  Asynchronous Federated Learning with Context-Aware LoRA Ad
 
 CHANGE LOG: Merged Structural Hygiene with Ensemble Continual Learning Math
 ─────────────────────────────────────────────────────────────────────────────────────────
-[RESTORED] Dual-Speed Alphas: Base strategy updates slowly (0.1) to preserve FWT/BWT, 
-           while Context Adapters update rapidly (0.9).
+[RESTORED] Dual-Speed Alphas: Base strategy updates slowly (base.mixing_alpha, 0.1) to
+           preserve FWT/BWT, while Context Adapters update rapidly (adapters.mixing_alpha, 0.9).
 [RESTORED] Expert Initialization: New contexts use the raw incoming client LoRA weights 
            as their pure foundation, rather than averaging them with initialized zeroes.
 [UPGRADE]  Ensemble Inference: `phase_to_context` now tracks a SET of all contexts seen 
@@ -28,7 +28,6 @@ import torch
 from torch.utils.data import DataLoader
 from threading import Lock
 import ray
-from omegaconf import DictConfig, OmegaConf
 import wandb
 
 from flwr.common import (
@@ -42,6 +41,9 @@ from algorithms.async_fl import AsynchronousStrategy, AsyncHistory
 from utils.compression_utils import find_classifier_module, partition_model_indices
 from utils.prototypes import client_transform, cosine_distance as calculate_cosine_distance
 from utils.evaluation import BankSnapshot, CLTracker, Evaluator
+from utils.config import to_plain_dict
+from utils.optim import build_optimizer
+from utils.seeding import derive_seed, seed_everything
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -95,14 +97,15 @@ class AsyncWorkerActor:
         self,
         model_fn: Any,
         train_loaders_ref: Any,
-        local_epochs: int = 3,
-        learning_rate: float = 0.01,
-        simulate_delay: bool = False,
-        min_delay: float = 0.5,
-        max_delay: float = 3.0,
-        compression_cfg: Optional[Dict[str, Any]] = None,
+        local_epochs: int,
+        optimizer_cfg: Dict[str, Any],
+        delay_cfg: Dict[str, Any],
+        compression_cfg: Dict[str, Any],
+        seed: int,
+        deterministic: bool = False,
         device_str: str = "cuda:0",
     ):
+        seed_everything(seed, deterministic)
         self.device = torch.device(device_str if torch.cuda.is_available() else "cpu")
         self.model = model_fn().to(self.device)
         self.train_loaders = (
@@ -111,11 +114,11 @@ class AsyncWorkerActor:
             else train_loaders_ref
         )
         self.local_epochs = local_epochs
-        self.learning_rate = learning_rate
-        self.simulate_delay = simulate_delay
-        self.min_delay = min_delay
-        self.max_delay = max_delay
-        self.compression_cfg = compression_cfg or {}
+        self.optimizer_cfg = optimizer_cfg
+        self.simulate_delay = bool(delay_cfg["enabled"])
+        self.min_delay = float(delay_cfg["min"])
+        self.max_delay = float(delay_cfg["max"])
+        self.compression_cfg = compression_cfg
 
     def fit(
         self,
@@ -140,7 +143,7 @@ class AsyncWorkerActor:
         self.model.load_state_dict(state_dict)
 
         self.model.train()
-        optimizer = torch.optim.SGD(self.model.parameters(), lr=self.learning_rate)
+        optimizer = build_optimizer(self.model.parameters(), self.optimizer_cfg)
         criterion = torch.nn.CrossEntropyLoss()
 
         total_loss = 0.0
@@ -239,35 +242,6 @@ class AsyncWorkerActor:
         return client_idx, fit_res, current_phase
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Config helper
-# ──────────────────────────────────────────────────────────────────────────────
-
-def get_async_config(cfg: DictConfig) -> Dict[str, Any]:
-    async_cfg = cfg.get("async", {})
-    if isinstance(async_cfg, DictConfig):
-        async_cfg = OmegaConf.to_container(async_cfg, resolve=True)
-    return {
-        "total_train_time":           async_cfg.get("total_train_time",       900),
-        "waiting_interval":           async_cfg.get("waiting_interval",        10),
-        "max_workers":                async_cfg.get("max_workers",              5),
-        "aggregation_strategy":       async_cfg.get("aggregation_strategy", "fedasync"),
-        "staleness_alpha":            async_cfg.get("staleness_alpha",        0.5),
-        "fedasync_mixing_alpha":      async_cfg.get("fedasync_mixing_alpha",  0.9),
-        "fedasync_a":                 async_cfg.get("fedasync_a",             0.5),
-        "use_staleness":              async_cfg.get("use_staleness",          True),
-        "use_sample_weighing":        async_cfg.get("use_sample_weighing",    True),
-        "send_gradients":             async_cfg.get("send_gradients",         False),
-        "server_artificial_delay":    async_cfg.get("server_artificial_delay",False),
-        "is_streaming":               async_cfg.get("is_streaming",           False),
-        "client_local_delay":         async_cfg.get("client_local_delay",     False),
-        "simulate_delay":             async_cfg.get("simulate_delay",         True),
-        "min_delay":                  async_cfg.get("min_delay",              0.5),
-        "max_delay":              async_cfg.get("max_delay",              3.0),
-        "client_selection_strategy":  async_cfg.get("client_selection_strategy", "round_robin"),
-        "loss_temperature":           async_cfg.get("loss_temperature",       1.0),
-    }
-
-# ──────────────────────────────────────────────────────────────────────────────
 # Client Scheduler
 # ──────────────────────────────────────────────────────────────────────────────
 
@@ -301,7 +275,6 @@ def get_next_client(strategy: str, registry: dict, available_clients: list, temp
 
 def run_async_simulation(
     cfg,
-    async_cfg,
     model_fn,
     train_loaders,
     test_loaders,
@@ -311,8 +284,7 @@ def run_async_simulation(
 ):
     num_clients = len(train_loaders)
 
-    raw_comp = cfg.get("context", {}).get("compression", {})
-    comp_dict = OmegaConf.to_container(raw_comp, resolve=True) if OmegaConf.is_config(raw_comp) else dict(raw_comp) if raw_comp else {}
+    comp_dict = to_plain_dict(cfg.context.prototype.compression)
 
     # ── Model & weight-index initialisation ───────────────────────────────────
     global_model = model_fn().to(device)
@@ -335,28 +307,31 @@ def run_async_simulation(
     )
 
     # ── Strategy factory ──────────────────────────────────────────────────────
-    def create_strategy(samples: int, custom_alpha: Optional[float] = None) -> AsynchronousStrategy:
-        alpha = custom_alpha if custom_alpha is not None else async_cfg["fedasync_mixing_alpha"]
+    agg_cfg = cfg.aggregation
+
+    def create_strategy(samples: int, mixing_alpha: float) -> AsynchronousStrategy:
         return AsynchronousStrategy(
             total_samples=samples,
-            staleness_alpha=async_cfg["staleness_alpha"],
-            fedasync_mixing_alpha=alpha,
-            fedasync_a=async_cfg["fedasync_a"],
+            staleness_alpha=agg_cfg.staleness.paflm_alpha,
+            fedasync_mixing_alpha=mixing_alpha,
+            fedasync_a=agg_cfg.staleness.a,
             num_clients=num_clients,
-            async_aggregation_strategy=async_cfg["aggregation_strategy"],
-            use_staleness=async_cfg["use_staleness"],
-            use_sample_weighing=async_cfg["use_sample_weighing"],
+            async_aggregation_strategy=agg_cfg.strategy,
+            use_staleness=agg_cfg.staleness.enabled,
+            use_sample_weighing=agg_cfg.sample_weighting,
         )
 
     # ── Phase & timing setup ──────────────────────────────────────────────────
-    total_train_time = async_cfg["total_train_time"]
-    waiting_interval = async_cfg["waiting_interval"]
-    client_strategy  = async_cfg["client_selection_strategy"]
-    temperature      = async_cfg["loss_temperature"]
+    total_train_time = cfg.asynchronous.total_train_time
+    waiting_interval = cfg.asynchronous.eval_interval
+    client_strategy  = cfg.scheduler.strategy
+    temperature      = cfg.scheduler.temperature
+    base_alpha       = cfg.base.mixing_alpha
+    adapter_alpha    = cfg.adapters.mixing_alpha
+    proto_ema        = cfg.context.prototype.ema
     print(f"[Scheduler] Client selection strategy: {client_strategy}")
 
-    cl_enabled  = cfg.get("cl", {}).get("enabled", False)
-    num_phases  = cfg.get("cl", {}).get("num_experiences", 1) if cl_enabled else 1
+    num_phases  = cfg.scenario.num_phases
     phase_duration = total_train_time / num_phases
 
     phase_total_samples = [
@@ -365,19 +340,15 @@ def run_async_simulation(
     ]
 
     # ### --- ENSEMBLE CHANGE: RESTORED DUAL-SPEED ALPHAS --- ###
-    base_strategy = create_strategy(phase_total_samples[0], custom_alpha=0.1)
+    base_strategy = create_strategy(phase_total_samples[0], base_alpha)
     context_strategies: Dict[int, AsynchronousStrategy] = (
-        {0: create_strategy(phase_total_samples[0], custom_alpha=0.9)} if use_lora else {}
+        {0: create_strategy(phase_total_samples[0], adapter_alpha)} if use_lora else {}
     )
 
     # ── Context bank state ────────────────────────────────────────────────────
     server_context_prototypes: Dict[int, np.ndarray] = {}
     next_context_id = 0
-    raw_threshold = cfg.get("context", {}).get("threshold", 0.15)
-    try:
-        context_distance_threshold = float(raw_threshold)
-    except (ValueError, TypeError):
-        context_distance_threshold = 0.35
+    context_distance_threshold = float(cfg.context.threshold)  # resolved from 'auto' in main.py
     context_assignments: Dict[int, int] = {}   
 
     # ### --- ENSEMBLE CHANGE: Upgrade to a SET to track all contexts seen in a phase --- ###
@@ -389,8 +360,7 @@ def run_async_simulation(
     current_global_phase = 0
 
     # ── Evaluator (oracle and/or prototype routing, see utils/evaluation.py) ──
-    raw_eval = cfg.get("eval", {})
-    eval_dict = OmegaConf.to_container(raw_eval, resolve=True) if OmegaConf.is_config(raw_eval) else dict(raw_eval or {})
+    eval_dict = {**to_plain_dict(cfg.eval), "seed": cfg.seed}
     evaluator = Evaluator(global_model, global_test_loaders, device, eval_dict, comp_dict)
     cl_trackers = {mode: CLTracker(num_phases) for mode in evaluator.modes}
     print(f"[Eval] Routing modes: {evaluator.modes} | primary: {evaluator.primary} "
@@ -474,7 +444,7 @@ def run_async_simulation(
 
                     if min_dist < context_distance_threshold:
                         # Radial unit-norm EMA update
-                        updated = 0.9 * server_context_prototypes[closest_ctx] + 0.1 * incoming_proto
+                        updated = proto_ema * server_context_prototypes[closest_ctx] + (1.0 - proto_ema) * incoming_proto
                         up_norm = np.linalg.norm(updated)
                         server_context_prototypes[closest_ctx] = updated / up_norm if up_norm > 1e-8 else updated
                         assigned_context = closest_ctx
@@ -512,7 +482,7 @@ def run_async_simulation(
             if use_lora:
                 if assigned_context not in context_adapters:
                     context_adapters[assigned_context] = ndarrays_to_parameters(inc_lora)
-                    context_strategies[assigned_context] = create_strategy(phase_total_samples[phase_idx], custom_alpha=0.9)
+                    context_strategies[assigned_context] = create_strategy(phase_total_samples[phase_idx], adapter_alpha)
                     lora_shift = "INITIALIZED"
                 else:
                     old_lora = parameters_to_ndarrays(context_adapters[assigned_context])
@@ -538,10 +508,10 @@ def run_async_simulation(
     if not ray.is_initialized():
         ray.init(ignore_reinit_error=True, include_dashboard=False)
 
-    max_workers = async_cfg.get("max_workers")
+    max_workers = cfg.asynchronous.max_workers
     if not max_workers:
         total_cpus = ray.cluster_resources().get("CPU", 1.0)
-        cpus_per_client = cfg.client.num_cpus or 1.0
+        cpus_per_client = cfg.resources.num_cpus or 1.0
         max_workers = max(1, int(total_cpus // cpus_per_client))
         print(f"[Ray] Auto-detected hardware concurrency limit: {max_workers} active tasks")
 
@@ -549,20 +519,20 @@ def run_async_simulation(
     train_loaders_ref = ray.put(train_loaders)
     workers = [
         AsyncWorkerActor.options(
-            num_cpus=cfg.client.num_cpus,
-            num_gpus=cfg.client.num_gpus,
+            num_cpus=cfg.resources.num_cpus,
+            num_gpus=cfg.resources.num_gpus,
         ).remote(
             model_fn=model_fn,
             train_loaders_ref=train_loaders_ref,
             local_epochs=cfg.client.local_epochs,
-            learning_rate=cfg.client.learning_rate,
-            simulate_delay=async_cfg["simulate_delay"],
-            min_delay=async_cfg["min_delay"],
-            max_delay=async_cfg["max_delay"],
+            optimizer_cfg=to_plain_dict(cfg.client.optimizer),
+            delay_cfg=to_plain_dict(cfg.client.delay),
             compression_cfg=comp_dict,
+            seed=derive_seed(cfg.seed, 1000 + worker_id),
+            deterministic=cfg.deterministic,
             device_str=str(device),
         )
-        for _ in range(max_workers)
+        for worker_id in range(max_workers)
     ]
 
     # ── Initial Dispatch ────────────────────────────────────────────────────────

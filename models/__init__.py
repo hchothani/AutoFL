@@ -1,5 +1,10 @@
 # models/__init__.py
 
+SUPPORTED_MODELS = (
+    "simple_cnn", "resnet18", "resnet34", "wide_resnet",
+    "mobilenet_v2", "mobilenet_v3_small", "mobilenet_v3_large",
+)
+
 def get_model_class(model_name: str):
     """
     The Plugin Registry: Lazy-loads and returns the uninstantiated PyTorch model class/function.
@@ -42,8 +47,4 @@ def get_model_class(model_name: str):
         return build_mobilenet_v3_large
         
     else:
-        supported = [
-            "simple_cnn", "resnet18", "resnet34", "wide_resnet", 
-            "mobilenet_v2", "mobilenet_v3_small", "mobilenet_v3_large"
-        ]
-        raise ValueError(f"Model '{model_name}' not found. Supported options: {supported}")
+        raise ValueError(f"Model '{model_name}' not found. Supported options: {list(SUPPORTED_MODELS)}")

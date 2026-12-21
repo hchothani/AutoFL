@@ -6,11 +6,6 @@ from models import get_model_class
 
 from utils.peft_utils import wrap_with_lora
 
-def validate_config(cfg: DictConfig):
-    """Ensure the config has the minimum required parameters."""
-    if "model" not in cfg or "name" not in cfg.model:
-        raise ValueError("[Config Error] Config must contain 'model.name'")
-
 def create_model(cfg: DictConfig):
     """
     Reads the config, dynamically inspects the requested model's signature, 
@@ -18,11 +13,13 @@ def create_model(cfg: DictConfig):
     """
     model_name = cfg.model.name
     
-    # 1. Extract dimensions from config (with safe fallbacks to CIFAR defaults)
-    num_classes = cfg.dataset.get("num_classes", 10)
-    in_channels = cfg.dataset.get("in_channels", 3)
-    input_size = cfg.dataset.get("input_size", 32)
-    lora_enabled = cfg.lora.get("enabled", False)
+    # 1. Dimensions come from the workload metadata (filled into cfg.runtime by main.py)
+    if cfg.runtime.num_classes is None:
+        raise RuntimeError("cfg.runtime.* is not filled yet: load the workload before building models")
+    num_classes = cfg.runtime.num_classes
+    in_channels = cfg.runtime.in_channels
+    input_size = cfg.runtime.input_size
+    lora_enabled = cfg.adapters.lora.enabled
     
     # 2. Get the blueprint function/class from our registry
     ModelConstructor = get_model_class(model_name)

@@ -9,14 +9,14 @@ def wrap_with_lora(base_model, cfg: DictConfig):
     Wraps a vanilla PyTorch model in LoRA adapters for Dual-Training.
     If LoRA is disabled in the config, it safely returns the base model.
     """
-    lora_enabled = cfg.get("lora", {}).get("enabled", False)
-    if not lora_enabled:
+    lora_cfg = cfg.adapters.lora
+    if not lora_cfg.enabled:
         return base_model
-        
+
     # 1. Extract config params
-    r = cfg.lora.get("r", 8)
-    alpha = cfg.lora.get("alpha", 16)
-    dropout = cfg.lora.get("dropout", 0.05)
+    r = lora_cfg.r
+    alpha = lora_cfg.alpha
+    dropout = lora_cfg.dropout
     
     target_modules = []
     for name, module in base_model.named_modules():

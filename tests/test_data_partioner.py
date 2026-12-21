@@ -21,7 +21,7 @@ def test_iid_partitioning():
     dataset = MockDataset()
     num_clients = 10
     
-    subsets = partition_iid(dataset, num_clients)
+    subsets = partition_iid(dataset, num_clients, seed=42)
     
     assert len(subsets) == num_clients
     # IID should split 1000 items perfectly into 10 groups of 100
@@ -33,7 +33,7 @@ def test_dirichlet_niid_partitioning():
     num_classes = 10
     alpha = 0.5 # Moderate skew
     
-    subsets = partition_niid(dataset, num_clients, num_classes, alpha)
+    subsets = partition_niid(dataset, num_clients, list(range(num_classes)), alpha, seed=42)
     
     assert len(subsets) == num_clients
     

@@ -78,7 +78,7 @@ def run_experiment(config_name: str, train_time: int = None):
         "--config-name", config_name,
     ]
     if train_time:
-        cmd.append(f"async.total_train_time={train_time}")
+        cmd.append(f"asynchronous.total_train_time={train_time}")
 
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"

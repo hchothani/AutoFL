@@ -2,14 +2,10 @@
 model:
   name: simple_cnn
 
-dataset:
+scenario:
   workload: gtsrb
   split: iid
-
-server:
-  num_clients: 5
-  min_fit: 5
-  min_eval: 5
+  num_vehicles: 5
 
 wb:
   group: benchmark_24_nocomp

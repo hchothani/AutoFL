@@ -1,0 +1,15 @@
+# AutoFL runtime dependencies.
+# UNPINNED: versions have not been recorded yet. Pin these from `pip freeze` on the GPU machine
+# before running paper experiments (reproducibility).
+torch
+torchvision
+flwr[simulation]   # uses fl.simulation.start_simulation (legacy Flower simulation API)
+ray
+peft
+omegaconf
+wandb
+numpy
+pandas
+
+# tests
+pytest

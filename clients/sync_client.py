@@ -5,11 +5,14 @@ import json
 import flwr as fl
 import torch
 import torch.nn as nn
-import torch.optim as optim
 from typing import Dict, List, Tuple
 import numpy as np
 
-from utils.compression_utils import compress_prototype, find_classifier_module
+from utils.compression_utils import find_classifier_module
+from utils.config import to_plain_dict
+from utils.optim import build_optimizer
+from utils.prototypes import client_transform
+from utils.seeding import derive_seed, seed_everything
 
 class SyncSimulatedClient(fl.client.NumPyClient):
     """A clean, standard synchronous Flower client."""
@@ -23,9 +26,11 @@ class SyncSimulatedClient(fl.client.NumPyClient):
         self.cfg = cfg
 
         # Extracting network simulation params
-        self.simulate_delay = cfg.client.get("simulate_delay", False)
-        self.min_delay = cfg.client.get("min_delay", 0.5)
-        self.max_delay = cfg.client.get("max_delay", 3.0)
+        self.simulate_delay = cfg.client.delay.enabled
+        self.min_delay = cfg.client.delay.min
+        self.max_delay = cfg.client.delay.max
+        self.optimizer_cfg = to_plain_dict(cfg.client.optimizer)
+        self.compression_cfg = to_plain_dict(cfg.context.prototype.compression)
 
     def get_parameters(self, config: Dict) -> List[np.ndarray]:
         return [val.cpu().numpy() for _, val in self.model.state_dict().items()]
@@ -39,6 +44,9 @@ class SyncSimulatedClient(fl.client.NumPyClient):
         # Dynamically select phase loader
         current_phase = config.get("current_phase", 0)
         active_train_loader = self.train_loaders[current_phase]
+        # Per (vehicle, round) RNG stream: reproducible, and not the same shuffle every round
+        seed_everything(derive_seed(self.cfg.seed, 2000 + int(self.cid), int(config.get("server_round", 0))),
+                        self.cfg.deterministic)
         
         if self.simulate_delay:
             download_delay = random.uniform(self.min_delay/2.0, self.max_delay/2.0)
@@ -46,7 +54,7 @@ class SyncSimulatedClient(fl.client.NumPyClient):
             
         self.set_parameters(parameters)
         self.model.train()
-        optimizer = optim.SGD(self.model.parameters(), lr=self.cfg.client.learning_rate)
+        optimizer = build_optimizer(self.model.parameters(), self.optimizer_cfg)
         criterion = nn.CrossEntropyLoss()
         
         total_loss = 0.0
@@ -106,17 +114,7 @@ class SyncSimulatedClient(fl.client.NumPyClient):
         # Calculate perfect centroid with external prototype compression
         if feature_count > 0:
             raw_proto = feature_sum / feature_count
-            comp_cfg = self.cfg.get("context", {}).get("compression", {}) if hasattr(self.cfg, "get") else {}
-            if hasattr(comp_cfg, "get") and comp_cfg.get("enabled", True):
-                compressed_proto = compress_prototype(
-                    raw_proto,
-                    target_dim=comp_cfg.get("target_dim", 84),
-                    centering=comp_cfg.get("centering", True),
-                    seed=comp_cfg.get("seed", 42)
-                )
-                client_prototype = compressed_proto.tolist()
-            else:
-                client_prototype = raw_proto.tolist()
+            client_prototype = client_transform(raw_proto, self.compression_cfg).tolist()
         else:
             client_prototype = None
 

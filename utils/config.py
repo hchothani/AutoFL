@@ -1,0 +1,461 @@
+"""
+utils/config.py
+========================================================================================
+Typed configuration schema, loader and validation for AutoFL.
+
+Load order (later wins):
+    schema defaults  ->  config/config.yaml  ->  --config-path/--config-name file  ->  CLI key=value
+
+Guarantees:
+  * Unknown keys and typos fail at startup (OmegaConf struct mode on a dataclass schema).
+  * Keys from the pre-schema layout are rejected with a pointer to their replacement.
+  * Types are enforced; choice fields and cross-field constraints are checked in validate().
+  * `runtime.*` is filled by main.py (dataset metadata, git info) and must not be set by users.
+========================================================================================
+"""
+
+import os
+import sys
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional
+
+from omegaconf import DictConfig, OmegaConf
+from omegaconf.errors import ConfigKeyError, ValidationError
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Schema
+# ──────────────────────────────────────────────────────────────────────────────
+
+@dataclass
+class ScenarioCfg:
+    workload: str = "cifar10"            # see workloads/__init__.py
+    data_dir: str = "./data"
+    num_phases: int = 5                  # 1 = static FL (no continual learning)
+    num_vehicles: int = 5                # size of the vehicle pool
+    split: str = "iid"                   # iid | niid
+    alpha: float = 0.5                   # Dirichlet concentration for niid
+
+
+@dataclass
+class ModelCfg:
+    name: str = "simple_cnn"             # see models/__init__.py
+
+
+@dataclass
+class OptimizerCfg:
+    name: str = "sgd"                    # sgd
+    lr: float = 0.01
+    momentum: float = 0.0
+    weight_decay: float = 0.0
+
+
+@dataclass
+class DelayCfg:
+    enabled: bool = False                # uniform sleep before download and after upload
+    min: float = 0.5                     # each sleep ~ U(min/2, max/2)
+    max: float = 3.0
+
+
+@dataclass
+class ClientCfg:
+    local_epochs: int = 3
+    batch_size: int = 32
+    optimizer: OptimizerCfg = field(default_factory=OptimizerCfg)
+    delay: DelayCfg = field(default_factory=DelayCfg)
+
+
+@dataclass
+class ResourcesCfg:
+    num_cpus: float = 2.0                # per vehicle / Ray worker
+    num_gpus: float = 0.2                # per vehicle / Ray worker (0 = CPU)
+    max_concurrency: Optional[int] = None  # caps Ray's total CPUs/GPUs to N vehicles' worth
+
+
+@dataclass
+class AsynchronousCfg:
+    total_train_time: float = 900.0      # seconds of training (eval time excluded)
+    eval_interval: float = 10.0          # seconds between evaluations
+    max_workers: Optional[int] = 5       # concurrent Ray workers (null = from CPU count)
+
+
+@dataclass
+class SynchronousCfg:
+    num_rounds: int = 10
+    fraction_fit: float = 1.0
+    min_fit: Optional[int] = None        # null = scenario.num_vehicles
+
+
+@dataclass
+class StalenessCfg:
+    enabled: bool = True
+    a: float = 0.5                       # fedasync polynomial decay: (t + 1)^-a
+    paflm_alpha: float = 0.5             # asyncfeded (PAFLM) staleness base
+
+
+@dataclass
+class AggregationCfg:
+    strategy: str = "fedasync"           # fedasync | asyncfeded | unweighted
+    staleness: StalenessCfg = field(default_factory=StalenessCfg)
+    sample_weighting: bool = True        # scale mixing by n_client / n_phase_total
+
+
+@dataclass
+class BaseCfg:
+    mixing_alpha: float = 0.1            # FedAsync mixing rate of the shared backbone
+
+
+@dataclass
+class LoraCfg:
+    enabled: bool = True                 # wraps every Linear and (non-depthwise) Conv2d
+    r: int = 8
+    alpha: int = 16
+    dropout: float = 0.05
+
+
+@dataclass
+class AdaptersCfg:
+    mixing_alpha: float = 0.9            # FedAsync mixing rate of a context adapter
+    lora: LoraCfg = field(default_factory=LoraCfg)
+
+
+@dataclass
+class CompressionCfg:
+    enabled: bool = False
+    target_dim: int = 84                 # projection only applies when feature dim > target_dim
+    centering: bool = True               # per-vector standardisation before projection
+    seed: int = 42                       # fixed so every vehicle uses the same projection
+
+
+@dataclass
+class PrototypeCfg:
+    ema: float = 0.9                     # bank prototype <- ema * old + (1 - ema) * incoming
+    compression: CompressionCfg = field(default_factory=CompressionCfg)
+
+
+@dataclass
+class ContextCfg:
+    threshold: Any = "auto"              # cosine-distance threshold: float in (0, 2] or "auto"
+    prototype: PrototypeCfg = field(default_factory=PrototypeCfg)
+
+
+@dataclass
+class EvalCfg:
+    routing: str = "both"                # oracle | prototype | both
+    primary: str = "prototype"           # oracle | prototype (must be enabled by routing)
+    vehicle_size: int = 200              # unlabeled samples per test vehicle
+    batch_size: int = 128
+
+
+@dataclass
+class SchedulerCfg:
+    strategy: str = "round_robin"        # round_robin | data_weighted | loss_weighted
+    temperature: float = 0.5             # softmax temperature for loss_weighted
+
+
+@dataclass
+class LoggingCfg:
+    output_root: str = "outputs"
+
+
+@dataclass
+class WandbCfg:
+    entity: Optional[str] = None
+    project: str = "autofl"
+    mode: str = "online"                 # online | offline | disabled
+    group: Optional[str] = None
+    run_name_keys: List[str] = field(default_factory=list)
+
+
+@dataclass
+class RuntimeCfg:
+    """Filled in by main.py. Never set these in a config file."""
+    num_classes: Optional[int] = None
+    in_channels: Optional[int] = None
+    input_size: Optional[int] = None
+    git_commit: Optional[str] = None
+    git_dirty: Optional[bool] = None
+
+
+@dataclass
+class AutoFLConfig:
+    seed: int = 42
+    deterministic: bool = False          # cuDNN deterministic kernels (slower)
+    mode: str = "async"                  # async | sync
+    scenario: ScenarioCfg = field(default_factory=ScenarioCfg)
+    model: ModelCfg = field(default_factory=ModelCfg)
+    client: ClientCfg = field(default_factory=ClientCfg)
+    resources: ResourcesCfg = field(default_factory=ResourcesCfg)
+    asynchronous: AsynchronousCfg = field(default_factory=AsynchronousCfg)
+    synchronous: SynchronousCfg = field(default_factory=SynchronousCfg)
+    aggregation: AggregationCfg = field(default_factory=AggregationCfg)
+    base: BaseCfg = field(default_factory=BaseCfg)
+    adapters: AdaptersCfg = field(default_factory=AdaptersCfg)
+    context: ContextCfg = field(default_factory=ContextCfg)
+    scheduler: SchedulerCfg = field(default_factory=SchedulerCfg)
+    eval: EvalCfg = field(default_factory=EvalCfg)
+    logging: LoggingCfg = field(default_factory=LoggingCfg)
+    wb: WandbCfg = field(default_factory=WandbCfg)
+    runtime: RuntimeCfg = field(default_factory=RuntimeCfg)
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Keys from the pre-schema layout -> what replaced them
+# A trailing ".*" matches the whole subtree.
+# ──────────────────────────────────────────────────────────────────────────────
+
+_REMOVED = "removed: it had no effect on the run"
+
+LEGACY_KEYS: Dict[str, str] = {
+    "client.num_cpus": "resources.num_cpus",
+    "client.num_gpus": "resources.num_gpus",
+    "client.max_concurrency": "resources.max_concurrency",
+    "client.learning_rate": "client.optimizer.lr",
+    "client.simulate_delay": "client.delay.enabled",
+    "client.min_delay": "client.delay.min",
+    "client.max_delay": "client.delay.max",
+    "client.falloff": _REMOVED,
+    "server.num_clients": "scenario.num_vehicles",
+    "server.num_rounds": "synchronous.num_rounds",
+    "server.fraction_fit": "synchronous.fraction_fit",
+    "server.min_fit": "synchronous.min_fit (null = scenario.num_vehicles)",
+    "server.fraction_eval": _REMOVED,
+    "server.min_eval": _REMOVED,
+    "server.strategy": _REMOVED,
+    "server.*": "see synchronous.* / scenario.num_vehicles",
+    "cl.enabled": "scenario.num_phases (1 = no continual learning)",
+    "cl.num_experiences": "scenario.num_phases",
+    "cl.strategy": _REMOVED,
+    "cl.*": "scenario.num_phases",
+    "dataset.workload": "scenario.workload",
+    "dataset.split": "scenario.split",
+    "dataset.alpha": "scenario.alpha",
+    "dataset.data_dir": "scenario.data_dir",
+    "dataset.num_classes": "runtime.num_classes (filled automatically from the workload)",
+    "dataset.in_channels": "runtime.in_channels (filled automatically from the workload)",
+    "dataset.input_size": "runtime.input_size (filled automatically from the workload)",
+    "dataset.*": "scenario.*",
+    "context.enabled": "removed: it was never read (routing always ran); a real flag returns in step 3",
+    "context.target_proto_dim": _REMOVED,
+    "context.compression.*": "context.prototype.compression.*",
+    "context.auto_threshold": "context.threshold: auto",
+    "lora.target_modules": "removed: it was ignored (every Linear/Conv2d is wrapped)",
+    "lora.*": "adapters.lora.*",
+    "async.enabled": "mode: async | sync",
+    "async.total_train_time": "asynchronous.total_train_time",
+    "async.waiting_interval": "asynchronous.eval_interval",
+    "async.max_workers": "asynchronous.max_workers",
+    "async.aggregation_strategy": "aggregation.strategy",
+    "async.staleness_alpha": "aggregation.staleness.paflm_alpha",
+    "async.fedasync_a": "aggregation.staleness.a",
+    "async.use_staleness": "aggregation.staleness.enabled",
+    "async.use_sample_weighing": "aggregation.sample_weighting",
+    "async.fedasync_mixing_alpha": "base.mixing_alpha / adapters.mixing_alpha (it was overridden by both)",
+    "async.client_selection_strategy": "scheduler.strategy",
+    "async.loss_temperature": "scheduler.temperature",
+    "async.simulate_delay": "client.delay.enabled",
+    "async.min_delay": "client.delay.min",
+    "async.max_delay": "client.delay.max",
+    "async.send_gradients": "removed: it was never passed to the strategy",
+    "async.server_artificial_delay": "removed: it was never passed to the strategy",
+    "async.is_streaming": _REMOVED,
+    "async.client_local_delay": _REMOVED,
+    "async.*": "asynchronous.* / aggregation.* / scheduler.*",
+    "eval.seed": "seed (test-vehicle assignment follows the global seed)",
+    "latency.*": "removed: the latency simulator is not wired into the active runners yet (step 5)",
+    "logging.save_client_metrics": _REMOVED,
+    "logging.save_server_metrics": _REMOVED,
+    "logging.append_run_name_to_dir": _REMOVED,
+    "logging.run_output_dir": _REMOVED,
+    "suite.*": "removed: suite metadata lives in run_benchmark_24.py",
+}
+
+CHOICES: Dict[str, tuple] = {
+    "mode": ("async", "sync"),
+    "scenario.split": ("iid", "niid"),
+    "client.optimizer.name": ("sgd",),
+    "aggregation.strategy": ("fedasync", "asyncfeded", "unweighted"),
+    "scheduler.strategy": ("round_robin", "data_weighted", "loss_weighted"),
+    "eval.routing": ("oracle", "prototype", "both"),
+    "eval.primary": ("oracle", "prototype"),
+    "wb.mode": ("online", "offline", "disabled"),
+}
+
+
+class ConfigError(ValueError):
+    """Raised for any invalid configuration, with a human-readable message."""
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Loading
+# ──────────────────────────────────────────────────────────────────────────────
+
+def _flat_keys(node: Any, prefix: str = "") -> List[str]:
+    if isinstance(node, dict):
+        keys = []
+        for k, v in node.items():
+            keys.extend(_flat_keys(v, f"{prefix}{k}."))
+        return keys or [prefix[:-1]]
+    return [prefix[:-1]]
+
+
+def _legacy_hits(keys: List[str]) -> List[str]:
+    hits = []
+    for key in keys:
+        replacement = LEGACY_KEYS.get(key)
+        if replacement is None:
+            for pattern, repl in LEGACY_KEYS.items():
+                if pattern.endswith(".*") and (key == pattern[:-2] or key.startswith(pattern[:-1])):
+                    replacement = repl
+                    break
+        if replacement is not None:
+            hits.append(f"  {key}  ->  {replacement}")
+    return hits
+
+
+def _check_source(container: Dict[str, Any], source: str) -> None:
+    keys = [k for k in _flat_keys(container) if k]
+    hits = _legacy_hits(keys)
+    if hits:
+        raise ConfigError(f"[Config] {source} uses keys from the old config layout:\n" + "\n".join(hits))
+    if any(k == "runtime" or k.startswith("runtime.") for k in keys):
+        raise ConfigError(f"[Config] {source} sets runtime.*, which is filled automatically and must not be set.")
+
+
+def _load_yaml(path: str) -> Dict[str, Any]:
+    data = OmegaConf.to_container(OmegaConf.load(path), resolve=False) or {}
+    data.pop("defaults", None)
+    return data
+
+
+def parse_cli(argv: List[str]) -> tuple:
+    """Returns (experiment_yaml_path or None, list of key=value overrides)."""
+    exp_path = None
+    if "--config-path" in argv and "--config-name" in argv:
+        cfg_dir = argv[argv.index("--config-path") + 1]
+        name = argv[argv.index("--config-name") + 1]
+        name = name[:-5] if name.endswith(".yaml") else name
+        exp_path = os.path.join(cfg_dir, f"{name}.yaml")
+        if not os.path.isfile(exp_path):
+            raise ConfigError(f"[Config] Experiment config not found: {exp_path}")
+    overrides = [a for a in argv if "=" in a and not a.startswith("--")]
+    return exp_path, overrides
+
+
+def load_config(
+    base_path: Optional[str] = "config/config.yaml",
+    exp_path: Optional[str] = None,
+    overrides: Optional[List[str]] = None,
+) -> DictConfig:
+    """Builds the validated config. Raises ConfigError with a readable message on any problem."""
+    layers = []
+    for path, label in ((base_path, "base config"), (exp_path, "experiment config")):
+        if path:
+            data = _load_yaml(path)
+            _check_source(data, f"{label} '{path}'")
+            layers.append((data, f"{label} '{path}'"))
+    if overrides:
+        cli = OmegaConf.to_container(OmegaConf.from_dotlist(list(overrides)))
+        _check_source(cli, "command-line overrides")
+        layers.append((cli, "command-line overrides"))
+
+    cfg = OmegaConf.structured(AutoFLConfig)
+    for data, label in layers:
+        try:
+            cfg = OmegaConf.merge(cfg, data)
+        except ConfigKeyError as e:
+            raise ConfigError(f"[Config] Unknown key in {label}: {e.full_key}  (typo? see utils/config.py)") from None
+        except ValidationError as e:
+            raise ConfigError(f"[Config] Invalid value in {label} for '{e.full_key}': {e.msg}") from None
+
+    validate(cfg)
+    return cfg
+
+
+def load_config_from_argv(argv: Optional[List[str]] = None) -> DictConfig:
+    exp_path, overrides = parse_cli(list(sys.argv[1:] if argv is None else argv))
+    return load_config("config/config.yaml", exp_path, overrides)
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Validation
+# ──────────────────────────────────────────────────────────────────────────────
+
+def validate(cfg: DictConfig) -> None:
+    errors: List[str] = []
+
+    for key, allowed in CHOICES.items():
+        val = OmegaConf.select(cfg, key)
+        if val not in allowed:
+            errors.append(f"{key}={val!r} must be one of {list(allowed)}")
+
+    if cfg.eval.routing != "both" and cfg.eval.primary != cfg.eval.routing:
+        errors.append(f"eval.primary={cfg.eval.primary!r} is not enabled by eval.routing={cfg.eval.routing!r}")
+
+    tau = cfg.context.threshold
+    if isinstance(tau, str):
+        if tau.strip().lower() != "auto":
+            try:
+                tau = float(tau)
+            except ValueError:
+                errors.append(f"context.threshold={tau!r} must be a number in (0, 2] or 'auto'")
+    if isinstance(tau, (int, float)) and not isinstance(tau, bool):
+        if not 0.0 < float(tau) <= 2.0:
+            errors.append(f"context.threshold={tau} must be in (0, 2]")
+        else:
+            cfg.context.threshold = float(tau)
+    elif not isinstance(tau, str):
+        errors.append(f"context.threshold={tau!r} must be a number in (0, 2] or 'auto'")
+
+    positives = {
+        "scenario.num_phases": cfg.scenario.num_phases,
+        "scenario.num_vehicles": cfg.scenario.num_vehicles,
+        "client.local_epochs": cfg.client.local_epochs,
+        "client.batch_size": cfg.client.batch_size,
+        "client.optimizer.lr": cfg.client.optimizer.lr,
+        "asynchronous.total_train_time": cfg.asynchronous.total_train_time,
+        "asynchronous.eval_interval": cfg.asynchronous.eval_interval,
+        "synchronous.num_rounds": cfg.synchronous.num_rounds,
+        "eval.vehicle_size": cfg.eval.vehicle_size,
+        "eval.batch_size": cfg.eval.batch_size,
+        "scenario.alpha": cfg.scenario.alpha,
+        "scheduler.temperature": cfg.scheduler.temperature,
+        "adapters.lora.r": cfg.adapters.lora.r,
+    }
+    errors += [f"{k}={v} must be > 0" for k, v in positives.items() if not v > 0]
+
+    unit_interval = {
+        "base.mixing_alpha": cfg.base.mixing_alpha,
+        "adapters.mixing_alpha": cfg.adapters.mixing_alpha,
+        "context.prototype.ema": cfg.context.prototype.ema,
+        "synchronous.fraction_fit": cfg.synchronous.fraction_fit,
+        "adapters.lora.dropout": cfg.adapters.lora.dropout,
+    }
+    errors += [f"{k}={v} must be in [0, 1]" for k, v in unit_interval.items() if not 0.0 <= v <= 1.0]
+
+    if cfg.client.delay.min > cfg.client.delay.max:
+        errors.append("client.delay.min must be <= client.delay.max")
+    if cfg.synchronous.min_fit is not None and not 0 < cfg.synchronous.min_fit <= cfg.scenario.num_vehicles:
+        errors.append("synchronous.min_fit must be in [1, scenario.num_vehicles] (or null)")
+    if cfg.asynchronous.max_workers is not None and cfg.asynchronous.max_workers < 1:
+        errors.append("asynchronous.max_workers must be >= 1 (or null)")
+    if cfg.resources.num_gpus < 0 or cfg.resources.num_cpus <= 0:
+        errors.append("resources.num_cpus must be > 0 and resources.num_gpus >= 0")
+
+    from workloads import _WORKLOAD_REGISTRY  # lightweight: registry only
+    if cfg.scenario.workload not in _WORKLOAD_REGISTRY:
+        errors.append(f"scenario.workload={cfg.scenario.workload!r} must be one of {sorted(_WORKLOAD_REGISTRY)}")
+
+    from models import SUPPORTED_MODELS
+    if cfg.model.name.lower() not in SUPPORTED_MODELS:
+        errors.append(f"model.name={cfg.model.name!r} must be one of {list(SUPPORTED_MODELS)}")
+
+    if errors:
+        raise ConfigError("[Config] Invalid configuration:\n" + "\n".join(f"  - {e}" for e in errors))
+
+
+def to_plain_dict(node: Any) -> Dict[str, Any]:
+    """Resolved plain-dict view of a (sub)config, for code that takes dicts."""
+    if OmegaConf.is_config(node):
+        return OmegaConf.to_container(node, resolve=True)
+    return dict(node or {})

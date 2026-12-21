@@ -20,10 +20,14 @@ def calculate_cosine_distance(vec_a: np.ndarray, vec_b: np.ndarray) -> float:
     return 1.0 - sim
 
 class ContextAwareFedAvg(fl.server.strategy.FedAvg):
-    def __init__(self, *args, **kwargs):
+    """FedAvg that logs prototype-based context assignments. The assignments are NOT used for
+    aggregation or evaluation yet (the sync counterpart of the full method is roadmap step 8)."""
+
+    def __init__(self, *args, context_threshold: float, prototype_ema: float, **kwargs):
         super().__init__(*args, **kwargs)
         self.server_context_prototypes = []
-        self.context_distance_threshold = 0.15 
+        self.context_distance_threshold = context_threshold
+        self.prototype_ema = prototype_ema
         self.context_assignments = {}
 
     def aggregate_fit(self, server_round: int, results: List[Tuple[fl.server.client_proxy.ClientProxy, fl.common.FitRes]], failures: List[Union[Tuple[fl.server.client_proxy.ClientProxy, fl.common.FitRes], BaseException]]) -> Tuple[Optional[fl.common.Parameters], Dict[str, fl.common.Scalar]]:
@@ -44,7 +48,7 @@ class ContextAwareFedAvg(fl.server.strategy.FedAvg):
                     closest_idx = distances.index(min_dist)
 
                     if min_dist < self.context_distance_threshold:
-                        self.server_context_prototypes[closest_idx] = (0.9 * self.server_context_prototypes[closest_idx]) + (0.1 * incoming_proto)
+                        self.server_context_prototypes[closest_idx] = (self.prototype_ema * self.server_context_prototypes[closest_idx]) + ((1.0 - self.prototype_ema) * incoming_proto)
                         assigned_context = closest_idx
                         print(f" [Context Bank] Vehicle {cid} assigned Context {assigned_context}")
                     else:
@@ -58,11 +62,9 @@ class ContextAwareFedAvg(fl.server.strategy.FedAvg):
 
 def run_sync_simulation(cfg, model_fn, train_loaders, test_loaders, global_test_loaders, device, wandb_enabled):
     """Pure synchronous FL execution loop using standard Flower logic."""
-    num_rounds = cfg.server.num_rounds
-    num_clients = cfg.server.num_clients
-
-    cl_enabled = cfg.get("cl", {}).get("enabled", False)
-    num_phases = cfg.get("cl", {}).get("num_experiences", 1) if cl_enabled else 1
+    num_rounds = cfg.synchronous.num_rounds
+    num_clients = cfg.scenario.num_vehicles
+    num_phases = cfg.scenario.num_phases
     rounds_per_phase = max(1, num_rounds // num_phases)
 
     phase_max_accs = [0.0] * num_phases
@@ -141,35 +143,36 @@ def run_sync_simulation(cfg, model_fn, train_loaders, test_loaders, global_test_
         
         print(f"[Phase: {current_phase}][Round {server_round} | {elapsed_time:.1f}] Global Eval - Loss: {avg_loss:.4f}, Accuracy: {avg_accuracy:.4f}")
         
+        log_dict = {
+            "sync/loss": avg_loss,
+            "sync/accuracy": avg_accuracy,
+            "sync/round": server_round,
+            "sync/elapsed_time": elapsed_time
+        }
+        if num_phases > 1:
+            for k, v in metrics_dict.items():
+                log_dict[f"sync/{k}"] = v
         if wandb_enabled:
-            log_dict = {
-                "sync/loss": avg_loss, 
-                "sync/accuracy": avg_accuracy,
-                "sync/round": server_round,
-                "sync/elapsed_time": elapsed_time
-            }
-            if cl_enabled:
-                for k, v in metrics_dict.items():
-                    log_dict[f"sync/{k}"] = v
             wandb.log(log_dict, step=server_round)
 
-            
         return avg_loss, log_dict
 
     # Setup Contextual Configuration
     def on_fit_config_fn(server_round: int) -> Dict[str, fl.common.Scalar]:        
         current_phase = min((server_round - 1) // rounds_per_phase, num_phases - 1)
         print(f"[Server] Round {server_round} starting. Instructing all vehicles to use Phase {current_phase}")
-        return {"current_phase": current_phase}
+        return {"current_phase": current_phase, "server_round": server_round}
 
     # 2. Strategy Initialization
     strategy = ContextAwareFedAvg(
-        fraction_fit=cfg.server.fraction_fit,
-        min_fit_clients=cfg.server.min_fit,
+        fraction_fit=cfg.synchronous.fraction_fit,
+        min_fit_clients=cfg.synchronous.min_fit or num_clients,
         min_available_clients=num_clients,
         evaluate_fn=evaluate_fn,
         on_fit_config_fn=on_fit_config_fn,
-        on_evaluate_config_fn=on_fit_config_fn
+        on_evaluate_config_fn=on_fit_config_fn,
+        context_threshold=float(cfg.context.threshold),
+        prototype_ema=cfg.context.prototype.ema,
     )
 
     # 3. Client Factory
@@ -190,7 +193,7 @@ def run_sync_simulation(cfg, model_fn, train_loaders, test_loaders, global_test_
         num_clients=num_clients,
         config=fl.server.ServerConfig(num_rounds=num_rounds),
         strategy=strategy,
-        client_resources={"num_cpus": cfg.client.num_cpus, "num_gpus": cfg.client.num_gpus},
+        client_resources={"num_cpus": cfg.resources.num_cpus, "num_gpus": cfg.resources.num_gpus},
         ray_init_args={
             "ignore_reinit_error": True,
         },
@@ -206,6 +209,6 @@ def run_sync_simulation(cfg, model_fn, train_loaders, test_loaders, global_test_
     return {
         "final_loss": final_loss,
         "final_accuracy": final_acc,
-        "total_updates": num_rounds * int(num_clients * cfg.server.fraction_fit),
+        "total_updates": num_rounds * int(num_clients * cfg.synchronous.fraction_fit),
         "elapsed_time": total_elapsed,
     }

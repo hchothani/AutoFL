@@ -30,7 +30,7 @@ from models.resnet import resnet18
 from models.simple_cnn import SimpleCNN
 from models.mobilenet import MobileNet
 from utils.peft_utils import wrap_with_lora
-from omegaconf import OmegaConf
+from utils.config import load_config
 
 
 def test_projection_matrix_orthogonality():
@@ -140,9 +140,7 @@ def test_standard_model_architectures():
 
 def test_peft_hook_dimension_integrity():
     print("\n--- Test 5: PEFT LoRA Hook Dimension Integrity ---")
-    cfg = OmegaConf.create({
-        "lora": {"enabled": True, "r": 8, "alpha": 16, "dropout": 0.05}
-    })
+    cfg = load_config(None, None, ["adapters.lora.enabled=true"])
 
     test_models = [
         ("ResNet-18", resnet18(num_classes=10), 512),
@@ -177,9 +175,7 @@ def test_peft_hook_dimension_integrity():
 
 def test_partition_model_indices():
     print("\n--- Test 6: Model-Agnostic Parameter Partitioning ---")
-    cfg = OmegaConf.create({
-        "lora": {"enabled": True, "r": 8, "alpha": 16, "dropout": 0.05}
-    })
+    cfg = load_config(None, None, ["adapters.lora.enabled=true"])
 
     models_to_test = [
         ("ResNet-18", resnet18(num_classes=10)),

@@ -1,53 +1,83 @@
----
-client:
-  num_cpus: 2
-  num_gpus: 0.20
-  local_epochs: 3
-  learning_rate: 0.01
-  batch_size: 32
-  simulate_delay: false
-  min_delay: 0.5
-  max_delay: 3
-  falloff: 0.0
-  max_concurrency: null
+# AutoFL base configuration.
+# Schema, types, allowed values and validation: utils/config.py
+# Override per experiment with --config-path/--config-name, or on the CLI as key=value.
+# Old (pre-schema) key names are rejected with a pointer to their replacement.
 
-server:
-  num_clients: 5
-  num_rounds: 10
-  fraction_fit: 1.0
-  fraction_eval: 1.0
-  min_fit: 5
-  min_eval: 5
-  strategy: fedavg
+seed: 42                 # drives data splits, model init, worker RNGs, test-vehicle assignment
+deterministic: false     # cuDNN deterministic kernels (slower)
+mode: async              # async | sync
 
-cl:
-  enabled: true          # Set to true for 5-phase Continual Learning runs
-  num_experiences: 5
-  strategy: naive
+scenario:
+  workload: cifar10      # cifar10 | cifar100 | gtsrb | mnist | eurosat | svhn
+  data_dir: ./data
+  num_phases: 5          # class-incremental phases; 1 = static FL
+  num_vehicles: 5
+  split: iid             # iid | niid
+  alpha: 0.5             # Dirichlet concentration (niid)
 
 model:
-  name: simple_cnn
+  name: simple_cnn       # simple_cnn | resnet18 | resnet34 | wide_resnet | mobilenet_v2 | mobilenet_v3_small | mobilenet_v3_large
+
+client:
+  local_epochs: 3
+  batch_size: 32
+  optimizer:
+    name: sgd
+    lr: 0.01
+    momentum: 0.0
+    weight_decay: 0.0
+  delay:                 # simulated transfer delay: sleep ~ U(min/2, max/2) before and after training
+    enabled: false
+    min: 0.5
+    max: 3.0
+
+resources:
+  num_cpus: 2            # per vehicle / Ray worker
+  num_gpus: 0.20         # per vehicle / Ray worker; 5 workers x 0.20 = 1 GPU
+  max_concurrency: null  # cap Ray to N vehicles' worth of CPUs/GPUs (null = all hardware)
+
+asynchronous:
+  total_train_time: 900  # seconds of training, split evenly across phases (eval time excluded)
+  eval_interval: 10      # seconds between evaluations
+  max_workers: 5         # concurrent Ray workers (null = derive from CPU count)
+
+synchronous:
+  num_rounds: 10         # split evenly across phases
+  fraction_fit: 1.0
+  min_fit: null          # null = scenario.num_vehicles
+
+aggregation:
+  strategy: fedasync     # fedasync | asyncfeded | unweighted
+  staleness:
+    enabled: true
+    a: 0.5               # fedasync: mixing *= (t_seconds + 1)^-a
+    paflm_alpha: 0.5     # asyncfeded staleness base
+  sample_weighting: true # mixing *= n_vehicle / n_phase_total
+
+base:
+  mixing_alpha: 0.1      # shared backbone: slow
+
+adapters:
+  mixing_alpha: 0.9      # per-context adapter (LoRA + classifier head + norm layers): fast
+  lora:
+    enabled: true        # wraps every Linear and non-depthwise Conv2d
+    r: 8
+    alpha: 16
+    dropout: 0.05
 
 context:
-  enabled: true          # Set to true for Context-Aware Prototype Routing
-  threshold: auto
-  target_proto_dim: 84
-  compression:
-    enabled: false
-    target_dim: 84
-    centering: true
-    seed: 42
+  threshold: auto        # cosine-distance threshold for a new context: number in (0, 2] or auto
+  prototype:
+    ema: 0.9             # bank prototype <- 0.9 * old + 0.1 * incoming (then renormalised)
+    compression:
+      enabled: false
+      target_dim: 84     # projection only when feature dim > target_dim
+      centering: true
+      seed: 42           # fixed projection shared by every vehicle
 
-lora:
-  enabled: true          # Set to true for LoRA Adapter Bank
-  r: 8
-  alpha: 16
-  dropout: 0.05
-  target_modules:
-    - "fc"
-    - "linear"
-    - "classifier"
-    - "Conv2d"
+scheduler:
+  strategy: round_robin  # round_robin | data_weighted | loss_weighted
+  temperature: 0.5       # loss_weighted softmax temperature
 
 # Evaluation: how test data is matched to a context adapter (see utils/evaluation.py)
 #   oracle    - phase p's test set uses the contexts phase-p training vehicles were routed to
@@ -60,72 +90,25 @@ eval:
   routing: both
   primary: prototype
   vehicle_size: 200      # unlabeled samples per test vehicle (prototype routing)
-  seed: 42               # fixed assignment of test samples to test vehicles
+  batch_size: 128
 
-dataset:
-  workload: cifar10
-  split: iid
-  num_classes: 10
-  in_channels: 3
-  input_size: 32
-  alpha: 0.5
-
-async:
-  enabled: true          # Set to true to run async_runner.py (false = sync FedAvg baseline)
-  max_workers: 5          # Matches client.num_gpus: 0.20 (5 concurrent Ray workers = 1.0 GPU)
-  total_train_time: 900
-  waiting_interval: 10
-  aggregation_strategy: fedasync
-  staleness_alpha: 0.5
-  fedasync_mixing_alpha: 0.9
-  fedasync_a: 0.5
-  use_staleness: true
-  use_sample_weighing: true
-  send_gradients: false
-  server_artificial_delay: false
-  is_streaming: false
-  client_local_delay: false
-  simulate_delay: false
-  min_delay: 0.5
-  max_delay: 3.0
-  client_selection_strategy: normal
-  loss_temperature: 0.5
+logging:
+  output_root: outputs
 
 wb:
   entity: dashlab
   project: autofl-abhijaat
-  mode: online
+  mode: online           # online | offline | disabled
   group: benchmark_24_nocomp
   run_name_keys:
-    - "dataset.workload"
+    - "scenario.workload"
     - "model.name"
-    - "server.num_clients"
-    - "dataset.split"
+    - "scenario.num_vehicles"
+    - "scenario.split"
     - "context.threshold"
-    - "async.enabled"
-    - "async.client_selection_strategy"
-    - "context.compression.enabled"
-    - "context.enabled"
-    - "lora.enabled"
-    - "cl.enabled"
-
-latency:
-  enabled: true
-  csv_path: omnet-data/latency_with_10cars2RSU_30.09.2025.csv
-  sampling_mode: chunk    # options: mean, trace, chunk, random
-  scaling_factor: 1.0
-  threshold_multiplier: 10000.0
-  drop_behavior: skip     # options: skip, remove
-  sleep: false            # physical sleep is disabled; use sleep_log to simulate latency in metrics
-  sleep_log: true
-  random_seed: 42
-  max_clients: 10
-  throughput_floor_kbps: 10.0
-  upload_multiplier: 1.0
-  download_multiplier: 1.0
-
-logging:
-  output_root: outputs
-  save_client_metrics: true
-  save_server_metrics: true
-  append_run_name_to_dir: true
+    - "mode"
+    - "scheduler.strategy"
+    - "context.prototype.compression.enabled"
+    - "adapters.lora.enabled"
+    - "scenario.num_phases"
+    - "seed"

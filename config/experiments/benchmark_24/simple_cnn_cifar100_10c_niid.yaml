@@ -2,14 +2,10 @@
 model:
   name: simple_cnn
 
-dataset:
+scenario:
   workload: cifar100
   split: niid
-
-server:
-  num_clients: 10
-  min_fit: 10
-  min_eval: 10
+  num_vehicles: 10
 
 wb:
   group: benchmark_24_nocomp

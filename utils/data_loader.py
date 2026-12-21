@@ -4,6 +4,7 @@ import numpy as np
 
 # Import the dynamic router
 from workloads import load_workload
+from utils.seeding import derive_seed
 
 def get_labels(dataset):
     """Recursively extracts labels, handling PyTorch Subsets safely."""
@@ -42,8 +43,9 @@ def split_dataset_by_phase(dataset, num_phases: int, num_classes: int):
         
     return phase_datasets, phase_classes_list
 
-def partition_niid(dataset, num_clients: int, phase_classes: list, alpha: float):
+def partition_niid(dataset, num_clients: int, phase_classes: list, alpha: float, seed: int):
     """Distributes dataset indices to clients using a Dirichlet Distribution (Non-IID)."""
+    rng = np.random.default_rng(seed)
     labels = get_labels(dataset)
     client_indices = {i : [] for i in range(num_clients)}
 
@@ -51,8 +53,8 @@ def partition_niid(dataset, num_clients: int, phase_classes: list, alpha: float)
         idx_k = np.where(labels == k)[0]
         if len(idx_k) == 0: continue
         
-        np.random.shuffle(idx_k)
-        proportions = np.random.dirichlet(np.repeat(alpha, num_clients))
+        rng.shuffle(idx_k)
+        proportions = rng.dirichlet(np.repeat(alpha, num_clients))
         proportions = np.cumsum(proportions) * len(idx_k)
         splits = proportions.astype(int)[:-1]
 
@@ -61,43 +63,48 @@ def partition_niid(dataset, num_clients: int, phase_classes: list, alpha: float)
             client_indices[i].extend(idx_k_split[i].tolist())
 
     for i in range(num_clients):
-        np.random.shuffle(client_indices[i])
+        rng.shuffle(client_indices[i])
 
     return [Subset(dataset, client_indices[i]) for i in range(num_clients)]
 
-def partition_iid(dataset, num_clients: int):
+def partition_iid(dataset, num_clients: int, seed: int):
     """Standard IID Partitioning"""
     total_size = len(dataset)
     base_size = total_size // num_clients
     remainder = total_size % num_clients
     lengths = [base_size + 1 if i < remainder else base_size for i in range(num_clients)]
-    return random_split(dataset, lengths, generator=torch.Generator().manual_seed(42))
+    return random_split(dataset, lengths, generator=torch.Generator().manual_seed(seed))
 
-def partition_dataset(dataset, num_clients: int, phase_classes: list, partition_type: str = "iid", alpha: float = 0.5):
+def partition_dataset(dataset, num_clients: int, phase_classes: list, partition_type: str, alpha: float, seed: int):
     """Split the global dataset into smaller chunks for each vehicle/client."""
     if partition_type == "iid":
         print(f"[Dataset] Partitioning IID..")
-        return partition_iid(dataset, num_clients)
-    elif partition_type in ["dirichlet", "non_iid", "niid"]:
+        return partition_iid(dataset, num_clients, seed)
+    elif partition_type == "niid":
         print(f"[Dataset] Partitioning NIID (Dirichlet alpha = {alpha})")
-        return partition_niid(dataset, num_clients, phase_classes, alpha)
+        return partition_niid(dataset, num_clients, phase_classes, alpha, seed)
     else:
         raise ValueError(f"Partition type '{partition_type}' is not supported.")
 
-def get_data_loaders(cfg, num_clients: int):
-    """Main entry point. Handles fetching, temporal splitting, and partitioning."""
-    workload_name = cfg.dataset.workload
-    data_dir = cfg.dataset.get("data_dir", "./data")
+def get_data_loaders(cfg):
+    """Main entry point. Handles fetching, temporal splitting, and partitioning.
+
+    Seeding: the IID split of every phase uses `seed` itself (identical to the old fixed 42 when
+    seed=42); the NIID Dirichlet split uses an independent stream per (phase, train/test).
+    """
+    workload_name = cfg.scenario.workload
+    data_dir = cfg.scenario.data_dir
     batch_size = cfg.client.batch_size
-    partition_type = cfg.dataset.get("split", "iid")
-    alpha = cfg.dataset.get("alpha", 0.5)
+    partition_type = cfg.scenario.split
+    alpha = cfg.scenario.alpha
+    num_clients = cfg.scenario.num_vehicles
+    num_phases = cfg.scenario.num_phases
+    seed = int(cfg.seed)
+    eval_batch_size = cfg.eval.batch_size
 
     global_train_dataset, global_test_dataset, metadata = load_workload(workload_name, data_dir)
     num_classes = metadata["num_classes"]
 
-    cl_enabled = cfg.get("cl", {}).get("enabled", False)
-    num_phases = cfg.get("cl", {}).get("num_experiences", 1) if cl_enabled else 1
-    
     # 1. Split temporally into phases
     train_phases, phase_classes_list = split_dataset_by_phase(global_train_dataset, num_phases, num_classes)
     test_phases, _ = split_dataset_by_phase(global_test_dataset, num_phases, num_classes)
@@ -111,11 +118,15 @@ def get_data_loaders(cfg, num_clients: int):
     for phase_idx in range(num_phases):
         phase_classes = phase_classes_list[phase_idx]
         
-        c_train_subsets = partition_dataset(train_phases[phase_idx], num_clients, phase_classes, partition_type, alpha)
-        c_test_subsets = partition_dataset(test_phases[phase_idx], num_clients, phase_classes, partition_type, alpha)
+        if partition_type == "iid":
+            train_seed = test_seed = seed
+        else:
+            train_seed, test_seed = derive_seed(seed, phase_idx, 0), derive_seed(seed, phase_idx, 1)
+        c_train_subsets = partition_dataset(train_phases[phase_idx], num_clients, phase_classes, partition_type, alpha, train_seed)
+        c_test_subsets = partition_dataset(test_phases[phase_idx], num_clients, phase_classes, partition_type, alpha, test_seed)
 
         global_test_loaders.append(
-            DataLoader(test_phases[phase_idx], batch_size=128, shuffle=False)
+            DataLoader(test_phases[phase_idx], batch_size=eval_batch_size, shuffle=False)
         )
         
         for cid in range(num_clients):
@@ -126,7 +137,5 @@ def get_data_loaders(cfg, num_clients: int):
             client_test_loaders[cid].append(
                 DataLoader(c_test_subsets[cid], batch_size=batch_size, shuffle=False)
             )
-
-    # global_test_loader = DataLoader(global_test_dataset, batch_size=128, shuffle=False)
 
     return client_train_loaders, client_test_loaders, global_test_loaders, metadata
