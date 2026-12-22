@@ -223,6 +223,15 @@ class AsynchronousStrategy:
         while time() - start < seconds:
             pass
 
+    def fedasync_weight(self, t_diff: float, num_samples: int) -> float:
+        """FedAsync mixing weight of an update: alpha * staleness(t_diff) * n / N (factors optional)."""
+        alpha_coeff = self.fedasync_mixing_alpha
+        if self.use_staleness:
+            alpha_coeff *= self.get_staleness_weight_coeff_fedasync_poly(t_diff=t_diff)
+        if self.use_sample_weighing:
+            alpha_coeff *= self.get_sample_weight_coeff(num_samples)
+        return alpha_coeff
+
     def aggregate_fedasync(
         self,
         global_param_arr: NDArrays,
@@ -243,11 +252,7 @@ class AsynchronousStrategy:
         Returns:
             Aggregated parameters as NDArrays
         """
-        alpha_coeff = self.fedasync_mixing_alpha
-        if self.use_staleness:
-            alpha_coeff *= self.get_staleness_weight_coeff_fedasync_poly(t_diff=t_diff)
-        if self.use_sample_weighing:
-            alpha_coeff *= self.get_sample_weight_coeff(num_samples)
+        alpha_coeff = self.fedasync_weight(t_diff, num_samples)
 
         if self.server_artificial_delay:
             self.busy_wait(0.5)

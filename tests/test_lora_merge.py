@@ -1,15 +1,7 @@
-import importlib.util
-from pathlib import Path
-
 import numpy as np
 import pytest
 
-pytest.importorskip("torch")
-pytest.importorskip("flwr")
-
-spec = importlib.util.spec_from_file_location("learnability", Path(__file__).resolve().parents[1] / "scripts/learnability.py")
-L = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(L)
+import core.lora_merge as L
 
 
 def _adapter(rng, r=2):
@@ -54,3 +46,29 @@ def test_product_mixing_is_best_rank_r_of_the_mixed_update():
     best = (u[:, :2] * s[:2]) @ vt[:2]
     assert np.allclose(dense(out[0], out[1]), best, atol=1e-4)
     assert np.allclose(out[4], (1 - w) * old[4] + w * new[4])
+
+
+def test_adapter_bank_product_mode_mixes_the_lora_update():
+    from flwr.common import parameters_to_ndarrays
+    from core.adapter_bank import AdapterBank
+    from core.aggregation import make_strategy_factory
+    from utils.config import load_config
+
+    rng = np.random.default_rng(2)
+    base = [rng.normal(size=(3,)).astype(np.float32)]
+    old, new = _adapter(rng), _adapter(rng)
+    keys = ["base.weight"] + KEYS
+    agg = load_config(None, None, ["aggregation.staleness.enabled=false", "aggregation.sample_weighting=false"]).aggregation
+    banks = {}
+    for mode in ("factors", "product"):
+        bank = AdapterBank(base + old, [0], list(range(1, 7)), make_strategy_factory(agg, 5),
+                           base_alpha=0.1, adapter_alpha=0.4, initial_phase_samples=100,
+                           lora_aggregation=mode, keys=keys)
+        bank.update_adapter(0, new, staleness=0.0, num_examples=10, phase_samples=100)
+        banks[mode] = parameters_to_ndarrays(bank.adapters[0])
+    w = 0.4
+    target = (1 - w) * dense(old[0], old[1]) + w * dense(new[0], new[1])
+    u, s, vt = np.linalg.svd(target, full_matrices=False)
+    assert np.allclose(dense(banks["product"][0], banks["product"][1]), (u[:, :2] * s[:2]) @ vt[:2], atol=1e-4)
+    assert np.allclose(banks["factors"][0], (1 - w) * old[0] + w * new[0], atol=1e-6)
+    assert np.allclose(banks["product"][4], banks["factors"][4], atol=1e-6)

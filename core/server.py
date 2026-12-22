@@ -33,7 +33,8 @@ class RSUServer:
         self.lock = Lock()
         self.update_count = 0
 
-        init_arrays = [val.cpu().numpy() for _, val in model.state_dict().items()]
+        state = model.state_dict()
+        init_arrays = [val.cpu().numpy() for val in state.values()]
         base_idx, adapter_idx = partition_model_indices(model)
         self.adapters = AdapterBank(
             init_arrays=init_arrays,
@@ -43,6 +44,8 @@ class RSUServer:
             base_alpha=cfg.base.mixing_alpha,
             adapter_alpha=cfg.adapters.mixing_alpha,
             initial_phase_samples=self.phase_total_samples[0],
+            lora_aggregation=cfg.adapters.lora.aggregation,
+            keys=list(state.keys()),
         )
         self.contexts = ContextBank(
             threshold=float(cfg.context.threshold),

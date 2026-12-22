@@ -23,6 +23,10 @@ Two ways of deciding WHICH adapter a test sample is evaluated with (`eval.routin
              argmin_k d_cos(proto_k(vehicle), P_k). Ties to "self-consistent" routing.
 
   both       Runs both; `eval.primary` chooses which one feeds the headline metrics.
+
+BatchNorm (client.bn_recalibration): with "arrival" every test vehicle re-estimates the BN running
+statistics of each model it evaluates on its own unlabeled chunk first (both modes), as a training
+vehicle does when it receives a model. Averaged running statistics do not match averaged weights.
 ========================================================================================
 """
 
@@ -35,6 +39,7 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
+from core.training import recalibrate_bn
 from utils.compression_utils import find_classifier_module
 from utils.prototypes import cosine_distance, finalize_prototype, flatten_features, unpack_batch
 
@@ -109,6 +114,14 @@ class CLTracker:
 # ──────────────────────────────────────────────────────────────────────────────
 
 class Evaluator:
+    """Evaluates a BankSnapshot on the per-phase test sets.
+
+    Each phase's test set is cut into fixed, seeded "test vehicles" of `eval.vehicle_size` samples.
+    With bn_recalibration="arrival" every test vehicle re-estimates the BatchNorm running statistics
+    of the model it receives on its own (unlabeled) chunk before predicting - in both routing modes,
+    exactly like a training vehicle does on arrival. With "off" the aggregated statistics are used.
+    The test sets are read once and kept on the evaluation device."""
+
     def __init__(
         self,
         model: torch.nn.Module,
@@ -116,6 +129,7 @@ class Evaluator:
         device: torch.device,
         eval_cfg: Optional[Dict[str, Any]] = None,
         comp_cfg: Optional[Dict[str, Any]] = None,
+        bn_recalibration: str = "off",
     ):
         eval_cfg = eval_cfg or {}
         routing = str(eval_cfg.get("routing", "both")).lower()
@@ -129,11 +143,14 @@ class Evaluator:
         self.primary = str(eval_cfg.get("primary", self.modes[0])).lower()
         if self.primary not in self.modes:
             raise ValueError(f"eval.primary='{self.primary}' is not among the enabled modes {self.modes}")
+        if bn_recalibration not in ("arrival", "off"):
+            raise ValueError(f"bn_recalibration must be 'arrival' or 'off', got '{bn_recalibration}'")
 
         self.model = model
-        self.test_loaders = test_loaders
         self.device = device
         self.comp_cfg = comp_cfg or {}
+        self.bn_recalibration = bn_recalibration
+        self.batch_size = int(eval_cfg.get("batch_size", 128))
         self.vehicle_size = int(eval_cfg.get("vehicle_size", 200))
         if self.vehicle_size < 1:
             raise ValueError("eval.vehicle_size must be >= 1")
@@ -145,17 +162,38 @@ class Evaluator:
         self.keys = list(state.keys())
         self.dtypes = {k: v.dtype for k, v in state.items()}
 
-        # Fixed, seeded assignment of each phase's test samples to test vehicles. Loaders are
-        # unshuffled, so position in the loader identifies the sample.
+        # Test data, read once (loaders are unshuffled and deterministic).
+        self.images: List[torch.Tensor] = []
+        self.labels: List[torch.Tensor] = []
+        for loader in test_loaders:
+            xs, ys = [], []
+            for batch in loader:
+                x, y = unpack_batch(batch, self.device)
+                if x is not None:
+                    xs.append(x)
+                    ys.append(y)
+            self.images.append(torch.cat(xs) if xs else torch.empty(0, device=self.device))
+            self.labels.append(torch.cat(ys) if ys else torch.empty(0, dtype=torch.long, device=self.device))
+
+        # Fixed, seeded assignment of each phase's test samples to test vehicles.
         rng = np.random.default_rng(int(eval_cfg.get("seed", 42)))
         self.vehicle_of_sample: List[np.ndarray] = []
+        self.vehicle_samples: List[List[torch.Tensor]] = []
         self.num_vehicles: List[int] = []
-        for loader in test_loaders:
-            n = len(loader.dataset)
+        for labels in self.labels:
+            n = int(labels.size(0))
             vid = np.empty(n, dtype=np.int64)
             vid[rng.permutation(n)] = np.arange(n) // self.vehicle_size
+            nv = math.ceil(n / self.vehicle_size)
             self.vehicle_of_sample.append(vid)
-            self.num_vehicles.append(math.ceil(n / self.vehicle_size))
+            self.vehicle_samples.append([
+                torch.as_tensor(np.flatnonzero(vid == v), device=self.device) for v in range(nv)
+            ])
+            self.num_vehicles.append(nv)
+
+    @property
+    def num_phases(self) -> int:
+        return len(self.labels)
 
     # ── helpers ───────────────────────────────────────────────────────────────
 
@@ -165,22 +203,100 @@ class Evaluator:
             for k, p in zip(self.keys, params)
         })
 
+    def _forward(self, x: torch.Tensor, want_features: bool) -> Tuple[torch.Tensor, Optional[np.ndarray]]:
+        """Eval-mode logits (and classifier-input features) for x, in eval.batch_size chunks."""
+        logits, feats = [], []
+        for chunk in x.split(self.batch_size):
+            logits.append(self.model(chunk))
+            if want_features:
+                feats.append(flatten_features(self._captured["f"]))
+        return torch.cat(logits), (np.concatenate(feats) if want_features else None)
+
+    def _phase_outputs(self, p: int, want_features: bool) -> Tuple[torch.Tensor, Optional[np.ndarray]]:
+        """Logits of every test sample of phase p under the loaded model, and (optionally) each
+        test vehicle's mean classifier-input feature. With bn_recalibration=arrival each test
+        vehicle first re-estimates the BN statistics on its own chunk."""
+        x = self.images[p]
+        n, nv = x.size(0), self.num_vehicles[p]
+        vehicle_feat: Optional[np.ndarray] = None
+        if self.bn_recalibration == "off":
+            logits, feats = self._forward(x, want_features)
+            if want_features:
+                vehicle_feat = np.zeros((nv, feats.shape[1]), dtype=np.float64)
+                np.add.at(vehicle_feat, self.vehicle_of_sample[p], feats)
+                vehicle_feat /= np.maximum(np.bincount(self.vehicle_of_sample[p], minlength=nv), 1)[:, None]
+            return logits, vehicle_feat
+
+        logits = None
+        for v, idx in enumerate(self.vehicle_samples[p]):
+            if idx.numel() == 0:
+                continue
+            xv = x[idx]
+            recalibrate_bn(self.model, xv.split(self.vehicle_size), self.device)
+            self.model.eval()
+            lv, fv = self._forward(xv, want_features)
+            if logits is None:
+                logits = torch.empty((n, lv.size(1)), dtype=lv.dtype, device=lv.device)
+            logits[idx] = lv
+            if want_features:
+                if vehicle_feat is None:
+                    vehicle_feat = np.zeros((nv, fv.shape[1]), dtype=np.float64)
+                vehicle_feat[v] = fv.mean(axis=0)
+        return logits, vehicle_feat
+
     def evaluate(self, snap: BankSnapshot) -> Dict[str, Tuple[float, Dict[str, float]]]:
         """Returns {mode: (mean_phase_loss, metrics)} for every enabled routing mode."""
         original = {k: v.detach().clone() for k, v in self.model.state_dict().items()}
+        was_training = self.model.training
         self.model.eval()
         results: Dict[str, Tuple[float, Dict[str, float]]] = {}
+        head = find_classifier_module(self.model)
+        self._captured: Dict[str, torch.Tensor] = {}
+        hook = head.register_forward_hook(lambda m, inp, out: self._captured.__setitem__("f", inp[0]))
         try:
             with torch.no_grad():
+                outputs = self._compute_outputs(snap)
                 if "oracle" in self.modes:
-                    results["oracle"] = self._eval_oracle(snap)
+                    results["oracle"] = self._eval_oracle(snap, outputs)
                 if "prototype" in self.modes:
-                    results["prototype"] = self._eval_prototype(snap)
+                    results["prototype"] = self._eval_prototype(snap, outputs)
         finally:
+            hook.remove()
             self.model.load_state_dict(original)
+            self.model.train(was_training)
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
         return results
+
+    def _oracle_contexts(self, snap: BankSnapshot, p: int) -> List[Any]:
+        return sorted(snap.phase_to_context.get(p) or {snap.default_ctx()})
+
+    def _prototype_candidates(self, snap: BankSnapshot) -> List[Any]:
+        candidates = sorted(c for c in snap.prototypes if not snap.adapters or c in snap.adapters)
+        # Nothing in the bank yet: every vehicle receives the default model.
+        return candidates or [snap.default_ctx()]
+
+    def _compute_outputs(self, snap: BankSnapshot) -> Dict[Tuple[Any, int], Tuple[torch.Tensor, Optional[np.ndarray]]]:
+        """(context, phase) -> (logits, per-vehicle features) for every pair a mode needs; each
+        context's model is loaded once."""
+        need: Dict[Any, Dict[int, bool]] = {}
+        if "oracle" in self.modes:
+            for p in range(self.num_phases):
+                for k in self._oracle_contexts(snap, p):
+                    need.setdefault(k, {})[p] = False
+        if "prototype" in self.modes:
+            candidates = self._prototype_candidates(snap)
+            want_feat = len(candidates) > 1
+            for k in candidates:
+                for p in range(self.num_phases):
+                    need.setdefault(k, {})[p] = need.get(k, {}).get(p, False) or want_feat
+        outputs = {}
+        for k in sorted(need, key=lambda c: (c is None, c)):
+            self._load(snap.full_params(k))
+            self.model.eval()
+            for p, want_feat in sorted(need[k].items()):
+                outputs[(k, p)] = self._phase_outputs(p, want_feat)
+        return outputs
 
     @staticmethod
     def _summarise(phase_losses, phase_correct, phase_total) -> Tuple[float, Dict[str, float]]:
@@ -194,96 +310,42 @@ class Evaluator:
 
     # ── oracle routing (task-aware upper bound) ──────────────────────────────
 
-    def _eval_oracle(self, snap: BankSnapshot) -> Tuple[float, Dict[str, float]]:
-        P = len(self.test_loaders)
+    def _eval_oracle(self, snap: BankSnapshot, outputs) -> Tuple[float, Dict[str, float]]:
+        P = self.num_phases
         losses, correct, total = [0.0] * P, [0] * P, [0] * P
-        default = snap.default_ctx()
-
-        for p, loader in enumerate(self.test_loaders):
-            contexts = sorted(snap.phase_to_context.get(p) or {default})
-
-            if len(contexts) == 1:
-                self._load(snap.full_params(contexts[0]))
-                for batch in loader:
-                    images, labels = unpack_batch(batch, self.device)
-                    if images is None:
-                        continue
-                    out = self.model(images)
-                    losses[p] += F.cross_entropy(out, labels, reduction="sum").item()
-                    correct[p] += out.argmax(1).eq(labels).sum().item()
-                    total[p] += labels.size(0)
+        for p in range(P):
+            labels = self.labels[p]
+            if labels.numel() == 0:
                 continue
-
-            # Ensemble: average of L2-normalised logits across the phase's contexts.
-            acc_logits: List[torch.Tensor] = []
-            batch_labels: List[torch.Tensor] = []
-            for i, ctx in enumerate(contexts):
-                self._load(snap.full_params(ctx))
-                b = 0
-                for batch in loader:
-                    images, labels = unpack_batch(batch, self.device)
-                    if images is None:
-                        continue
-                    out = F.normalize(self.model(images), p=2, dim=1, eps=1e-8)
-                    if i == 0:
-                        acc_logits.append(out)
-                        batch_labels.append(labels)
-                    else:
-                        acc_logits[b] += out
-                    b += 1
-            for logits, labels in zip(acc_logits, batch_labels):
-                logits = logits / len(contexts)
-                losses[p] += F.cross_entropy(logits, labels, reduction="sum").item()
-                correct[p] += logits.argmax(1).eq(labels).sum().item()
-                total[p] += labels.size(0)
-
+            contexts = self._oracle_contexts(snap, p)
+            if len(contexts) == 1:
+                logits = outputs[(contexts[0], p)][0]
+            else:
+                # Ensemble: average of L2-normalised logits across the phase's contexts.
+                logits = sum(F.normalize(outputs[(k, p)][0], p=2, dim=1, eps=1e-8) for k in contexts) / len(contexts)
+            losses[p] = F.cross_entropy(logits, labels, reduction="sum").item()
+            correct[p] = int(logits.argmax(1).eq(labels).sum().item())
+            total[p] = int(labels.size(0))
         return self._summarise(losses, correct, total)
 
     # ── prototype routing (deployment-faithful) ──────────────────────────────
 
-    def _eval_prototype(self, snap: BankSnapshot) -> Tuple[float, Dict[str, float]]:
-        P = len(self.test_loaders)
-        candidates = sorted(c for c in snap.prototypes if not snap.adapters or c in snap.adapters)
-        if not candidates:
-            # Nothing in the bank yet: every vehicle receives the default model.
-            candidates = [snap.default_ctx()]
+    def _eval_prototype(self, snap: BankSnapshot, outputs) -> Tuple[float, Dict[str, float]]:
+        P = self.num_phases
+        candidates = self._prototype_candidates(snap)
         route_by_signature = len(candidates) > 1
 
-        # Per (context, phase): per-sample correctness + loss, per-vehicle feature sums.
+        # Per (context, phase): per-sample correctness + loss; per-vehicle mean feature.
         correct = {k: [None] * P for k in candidates}
         loss = {k: [None] * P for k in candidates}
-        feat_sum = {k: [None] * P for k in candidates}
-
-        head = find_classifier_module(self.model)
-        captured: Dict[str, torch.Tensor] = {}
-        hook = head.register_forward_hook(lambda m, inp, out: captured.__setitem__("f", inp[0]))
-        try:
-            for k in candidates:
-                self._load(snap.full_params(k))
-                for p, loader in enumerate(self.test_loaders):
-                    n = len(loader.dataset)
-                    c_arr = np.zeros(n, dtype=bool)
-                    l_arr = np.zeros(n, dtype=np.float64)
-                    fsum = None
-                    offset = 0
-                    for batch in loader:
-                        images, labels = unpack_batch(batch, self.device)
-                        if images is None:
-                            continue
-                        out = self.model(images)
-                        bsz = labels.size(0)
-                        sl = slice(offset, offset + bsz)
-                        c_arr[sl] = out.argmax(1).eq(labels).cpu().numpy()
-                        l_arr[sl] = F.cross_entropy(out, labels, reduction="none").cpu().numpy()
-                        if route_by_signature:
-                            feats = flatten_features(captured["f"])
-                            if fsum is None:
-                                fsum = np.zeros((self.num_vehicles[p], feats.shape[1]), dtype=np.float64)
-                            np.add.at(fsum, self.vehicle_of_sample[p][sl], feats)
-                        offset += bsz
-                    correct[k][p], loss[k][p], feat_sum[k][p] = c_arr, l_arr, fsum
-        finally:
-            hook.remove()
+        vfeat = {k: [None] * P for k in candidates}
+        for k in candidates:
+            for p in range(P):
+                logits, feats = outputs[(k, p)]
+                labels = self.labels[p]
+                correct[k][p] = logits.argmax(1).eq(labels).cpu().numpy()
+                loss[k][p] = F.cross_entropy(logits, labels, reduction="none").double().cpu().numpy()
+                vfeat[k][p] = feats
 
         losses, n_correct, n_total = [0.0] * P, [0] * P, [0] * P
         metrics: Dict[str, float] = {}
@@ -304,7 +366,7 @@ class Evaluator:
                 if route_by_signature:
                     dists = [
                         cosine_distance(
-                            finalize_prototype(feat_sum[k][p][v] / counts[v], self.comp_cfg),
+                            finalize_prototype(vfeat[k][p][v], self.comp_cfg),
                             snap.prototypes[k],
                         )
                         for k in candidates

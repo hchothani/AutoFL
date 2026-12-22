@@ -100,6 +100,10 @@ def test_every_legacy_pattern_is_rejected():
     ("model.name=vit", "model.name"),
     ("synchronous.min_fit=99", "synchronous.min_fit"),
     ("runtime.num_classes=10", "runtime"),
+    ("model.init=pretrained", "model.init"),
+    ("client.bn_recalibration=always", "client.bn_recalibration"),
+    ("client.bn_recalibration_batches=0", "client.bn_recalibration_batches"),
+    ("adapters.lora.aggregation=svd", "adapters.lora.aggregation"),
 ])
 def test_invalid_configs_fail_with_readable_message(override, fragment):
     with pytest.raises(ConfigError) as e:
@@ -162,3 +166,23 @@ def test_norm_mode_flag():
     assert load_config(None, None, ["client.norm_mode=frozen"]).client.norm_mode == "frozen"
     with _pt.raises(ConfigError):
         load_config(None, None, ["client.norm_mode=bogus"])
+
+
+def test_model_init_resolves_pretrained_per_architecture():
+    from utils.config import resolve_pretrained
+    assert load().model.init == "auto"
+    assert resolve_pretrained(load("model.name=resnet18")) is True
+    assert resolve_pretrained(load("model.name=simple_cnn")) is False
+    assert resolve_pretrained(load("model.name=resnet18", "model.init=scratch")) is False
+    assert resolve_pretrained(load("model.name=mobilenet_v2", "model.init=imagenet")) is True
+    with pytest.raises(ConfigError, match="no ImageNet weights"):
+        load("model.name=simple_cnn", "model.init=imagenet")
+
+
+def test_bn_recalibration_and_lora_aggregation_defaults():
+    cfg = load()
+    assert cfg.client.bn_recalibration == "arrival"
+    assert cfg.adapters.lora.aggregation == "factors"
+    assert load("adapters.lora.aggregation=product").adapters.lora.aggregation == "product"
+    with pytest.raises(ConfigError, match="aggregation.strategy=fedasync"):
+        load("adapters.lora.aggregation=product", "aggregation.strategy=unweighted")

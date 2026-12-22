@@ -4,16 +4,19 @@ The model's state is partitioned (utils.compression_utils.partition_model_indice
   base     - the shared backbone, mixed from every upload at `base.mixing_alpha`
   adapter  - LoRA weights + classifier head + normalisation layers, one copy per context,
              mixed at `adapters.mixing_alpha`
+LoRA pairs in the adapter are mixed per `lora_aggregation` (core/lora_merge.py): element-wise
+("factors") or as the low-rank product B@A re-factored to rank r ("product").
 A new context's adapter is initialised directly from the uploading vehicle's adapter weights.
 Context 0 starts from the model's initial adapter, so its first upload is mixed, not copied.
 """
 
-from typing import Any, Dict, List, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 from flwr.common import Parameters, ndarrays_to_parameters, parameters_to_ndarrays
 
 from core.aggregation import StrategyFactory
+from core.lora_merge import lora_pairs, mix_lora_product
 
 
 def l1_shift(old: List[np.ndarray], new: List[np.ndarray]) -> float:
@@ -31,12 +34,22 @@ class AdapterBank:
         base_alpha: float,
         adapter_alpha: float,
         initial_phase_samples: int,
+        lora_aggregation: str = "factors",
+        keys: Optional[Sequence[str]] = None,
     ):
         self.base_idx = list(base_idx)
         self.adapter_idx = list(adapter_idx)
         self.total_len = len(init_arrays)
         self.factory = strategy_factory
         self.adapter_alpha = adapter_alpha
+        if lora_aggregation not in ("factors", "product"):
+            raise ValueError(f"lora_aggregation must be 'factors' or 'product', got '{lora_aggregation}'")
+        self.lora_aggregation = lora_aggregation
+        self.lora_pairs: List[Tuple[int, int]] = []
+        if lora_aggregation == "product":
+            if keys is None:
+                raise ValueError("lora_aggregation='product' needs the state-dict keys")
+            self.lora_pairs = lora_pairs([keys[i] for i in self.adapter_idx])
 
         init_base, init_adapter = self.split(init_arrays)
         self.base: Parameters = ndarrays_to_parameters(init_base)
@@ -94,7 +107,11 @@ class AdapterBank:
         old = parameters_to_ndarrays(self.adapters[context])
         strategy = self.adapter_strategies[context]
         strategy.total_samples = phase_samples
-        self.adapters[context] = strategy.average(
-            self.adapters[context], ndarrays_to_parameters(inc_adapter), staleness, num_examples
-        )
+        if self.lora_pairs:
+            w = strategy.fedasync_weight(staleness, num_examples)
+            self.adapters[context] = ndarrays_to_parameters(mix_lora_product(old, inc_adapter, w, self.lora_pairs))
+        else:
+            self.adapters[context] = strategy.average(
+                self.adapters[context], ndarrays_to_parameters(inc_adapter), staleness, num_examples
+            )
         return l1_shift(old, parameters_to_ndarrays(self.adapters[context]))

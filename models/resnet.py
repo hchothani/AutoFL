@@ -1,68 +1,36 @@
-import torch
+"""ResNet-18 / ResNet-34 (torchvision architecture), optionally ImageNet-pretrained.
+
+The same architecture is used with and without pretrained weights, so `model.init` ablates the
+initialisation only. For inputs <= 64 px the 7x7 stem runs at stride 1 and the max-pool is dropped,
+so a 32x32 image reaches the last stage at 4x4 (the usual CIFAR adaptation); every pretrained weight
+is kept. A different number of input channels replaces conv1 (randomly initialised). The head is a
+fresh Linear. Pretrained weights are cached under $TORCH_HOME (default ~/.cache/torch).
+"""
+
 import torch.nn as nn
+from torchvision.models import ResNet18_Weights, ResNet34_Weights, resnet18 as tv_resnet18, resnet34 as tv_resnet34
 
-class BasicBlock(nn.Module):
-    expansion = 1
-    def __init__(self, in_channels, out_channels, stride=1):
-        super().__init__()
-        self.residual_function = nn.Sequential(
-            nn.Conv2d(in_channels, out_channels, kernel_size=3, stride=stride, padding=1, bias=False),
-            nn.BatchNorm2d(out_channels),
-            nn.ReLU(inplace=True),
-            nn.Conv2d(out_channels, out_channels * BasicBlock.expansion, kernel_size=3, padding=1, bias=False),
-            nn.BatchNorm2d(out_channels * BasicBlock.expansion),
-        )
-        self.shortcut = nn.Sequential()
-        if stride != 1 or in_channels != BasicBlock.expansion * out_channels:
-            self.shortcut = nn.Sequential(
-                nn.Conv2d(in_channels, out_channels * BasicBlock.expansion, kernel_size=1, stride=stride, bias=False),
-                nn.BatchNorm2d(out_channels * BasicBlock.expansion),
-            )
+_BUILDERS = {
+    18: (tv_resnet18, ResNet18_Weights.IMAGENET1K_V1),
+    34: (tv_resnet34, ResNet34_Weights.IMAGENET1K_V1),
+}
 
-    def forward(self, x):
-        return nn.ReLU(inplace=True)(self.residual_function(x) + self.shortcut(x))
 
-class ResNetBase(nn.Module):
-    def __init__(self, block, num_block, num_classes=10, in_channels=3):
-        super().__init__()
-        self.in_channels_internal = 64
+def _resnet(depth: int, num_classes: int, in_channels: int, input_size: int, pretrained: bool) -> nn.Module:
+    builder, weights = _BUILDERS[depth]
+    model = builder(weights=weights if pretrained else None)
+    if in_channels != 3:
+        model.conv1 = nn.Conv2d(in_channels, 64, kernel_size=7, stride=2, padding=3, bias=False)
+    if input_size <= 64:
+        model.conv1.stride = (1, 1)
+        model.maxpool = nn.Identity()
+    model.fc = nn.Linear(model.fc.in_features, num_classes)
+    return model
 
-        # DYNAMIC CHANNELS: Replaced hardcoded 3 with in_channels
-        self.conv1 = nn.Sequential(
-            nn.Conv2d(in_channels, 64, kernel_size=3, padding=1, bias=False),
-            nn.BatchNorm2d(64),
-            nn.ReLU(inplace=True),
-        )
-        self.conv2_x = self._make_layer(block, 64, num_block[0], 1)
-        self.conv3_x = self._make_layer(block, 128, num_block[1], 2)
-        self.conv4_x = self._make_layer(block, 256, num_block[2], 2)
-        self.conv5_x = self._make_layer(block, 512, num_block[3], 2)
-        
-        # Adaptive pooling handles 28x28, 32x32, 224x224 naturally
-        self.avg_pool = nn.AdaptiveAvgPool2d((1, 1))
-        self.fc = nn.Linear(512 * block.expansion, num_classes)
 
-    def _make_layer(self, block, out_channels, num_blocks, stride):
-        strides = [stride] + [1] * (num_blocks - 1)
-        layers = []
-        for s in strides:
-            layers.append(block(self.in_channels_internal, out_channels, s))
-            self.in_channels_internal = out_channels * block.expansion
-        return nn.Sequential(*layers)
+def resnet18(num_classes: int = 10, in_channels: int = 3, input_size: int = 32, pretrained: bool = False) -> nn.Module:
+    return _resnet(18, num_classes, in_channels, input_size, pretrained)
 
-    def forward(self, x):
-        x = self.conv1(x)
-        x = self.conv2_x(x)
-        x = self.conv3_x(x)
-        x = self.conv4_x(x)
-        x = self.conv5_x(x)
-        x = self.avg_pool(x)
-        x = x.view(x.size(0), -1)
-        return self.fc(x)
 
-# The exported builder functions
-def resnet18(num_classes=10, in_channels=3):
-    return ResNetBase(BasicBlock, [2, 2, 2, 2], num_classes, in_channels)
-
-def resnet34(num_classes=10, in_channels=3):
-    return ResNetBase(BasicBlock, [3, 4, 6, 3], num_classes, in_channels)
+def resnet34(num_classes: int = 10, in_channels: int = 3, input_size: int = 32, pretrained: bool = False) -> nn.Module:
+    return _resnet(34, num_classes, in_channels, input_size, pretrained)

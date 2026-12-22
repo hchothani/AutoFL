@@ -4,6 +4,9 @@ import sys
 # Prevent PyTorch virtual memory fragmentation in long multi-phase FL runs
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
+# Pretrained weights are cached inside the repository (gitignored); Ray workers inherit this.
+os.environ.setdefault("TORCH_HOME", os.path.join(os.path.dirname(os.path.abspath(__file__)), ".torch"))
+
 # Comment below if you want Ray Warnings and Logs
 os.environ["RAY_BACKEND_LOG_LEVEL"] = "fatal"
 
@@ -22,7 +25,7 @@ import torch
 import wandb
 from omegaconf import OmegaConf
 
-from utils.config import ConfigError, load_config_from_argv
+from utils.config import ConfigError, load_config_from_argv, resolve_pretrained
 from utils.data_loader import get_data_loaders
 from utils.logger import generate_run_name
 from utils.model_factory import get_model_fn
@@ -104,7 +107,9 @@ def main():
     cfg.runtime.input_size = metadata["input_size"]
     print(f"[System] Auto-configured model inputs: {cfg.runtime.in_channels} channels, {cfg.runtime.num_classes} classes.")
 
-    # Model
+    # Model (built once here, before the Ray workers start, so pretrained weights are cached first)
+    cfg.runtime.pretrained = resolve_pretrained(cfg)
+    print(f"[Model] Initialisation: {'ImageNet-pretrained' if cfg.runtime.pretrained else 'from scratch'} (model.init={cfg.model.init})")
     model_fn = get_model_fn(cfg)
     test_model = model_fn()
     print(f"[Model] Successfully initialized {cfg.model.name} for {cfg.runtime.num_classes} classes.")

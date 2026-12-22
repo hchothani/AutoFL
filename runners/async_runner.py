@@ -26,7 +26,7 @@ from flwr.common import Code, FitRes, Status, ndarrays_to_parameters, parameters
 
 from core.scheduler import VehicleScheduler
 from core.server import RSUServer
-from core.training import compute_prototype, load_arrays, local_train, model_arrays
+from core.training import compute_prototype, load_arrays, local_train, model_arrays, recalibrate_bn
 from utils.config import to_plain_dict
 from utils.evaluation import CLTracker, Evaluator
 from utils.seeding import derive_seed, seed_everything
@@ -45,6 +45,8 @@ class AsyncWorkerActor:
         local_epochs: int,
         optimizer_cfg: Dict[str, Any],
         norm_mode: str,
+        bn_recalibration: str,
+        bn_recalibration_batches: int,
         delay_cfg: Dict[str, Any],
         compression_cfg: Dict[str, Any],
         seed: int,
@@ -60,6 +62,8 @@ class AsyncWorkerActor:
         self.local_epochs = local_epochs
         self.optimizer_cfg = optimizer_cfg
         self.norm_mode = norm_mode
+        self.bn_recalibration = bn_recalibration
+        self.bn_recalibration_batches = bn_recalibration_batches
         self.simulate_delay = bool(delay_cfg["enabled"])
         self.min_delay = float(delay_cfg["min"])
         self.max_delay = float(delay_cfg["max"])
@@ -75,6 +79,8 @@ class AsyncWorkerActor:
 
         self._delay()  # download
         load_arrays(self.model, parameters_to_ndarrays(params))
+        if self.bn_recalibration == "arrival":
+            recalibrate_bn(self.model, loader, self.device, self.bn_recalibration_batches)
         avg_loss = local_train(self.model, loader, self.local_epochs, self.optimizer_cfg, self.device, self.norm_mode)
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -196,10 +202,11 @@ def run_async_simulation(
 
     # ── Evaluation ────────────────────────────────────────────────────────────
     eval_dict = {**to_plain_dict(cfg.eval), "seed": cfg.seed}
-    evaluator = Evaluator(global_model, global_test_loaders, device, eval_dict, comp_dict)
+    evaluator = Evaluator(global_model, global_test_loaders, device, eval_dict, comp_dict,
+                          bn_recalibration=cfg.client.bn_recalibration)
     cl_trackers = {mode: CLTracker(num_phases) for mode in evaluator.modes}
     print(f"[Eval] Routing modes: {evaluator.modes} | primary: {evaluator.primary} "
-          f"| test vehicle size: {evaluator.vehicle_size}")
+          f"| test vehicle size: {evaluator.vehicle_size} | BN recalibration: {evaluator.bn_recalibration}")
 
     def flatten_results(results, phase_for_cl: Optional[int]) -> Tuple[float, float, Dict[str, float]]:
         """Adds CL metrics per mode and flattens to W&B keys.
@@ -255,6 +262,8 @@ def run_async_simulation(
             local_epochs=cfg.client.local_epochs,
             optimizer_cfg=to_plain_dict(cfg.client.optimizer),
             norm_mode=cfg.client.norm_mode,
+            bn_recalibration=cfg.client.bn_recalibration,
+            bn_recalibration_batches=cfg.client.bn_recalibration_batches,
             delay_cfg=to_plain_dict(cfg.client.delay),
             compression_cfg=comp_dict,
             seed=derive_seed(cfg.seed, 1000 + worker_id),

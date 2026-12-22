@@ -40,6 +40,9 @@ class ScenarioCfg:
 @dataclass
 class ModelCfg:
     name: str = "simple_cnn"             # see models/__init__.py
+    # auto: ImageNet weights when the architecture has them (models.PRETRAINED_MODELS), else scratch
+    # imagenet: require ImageNet weights | scratch: random initialisation (ablation)
+    init: str = "auto"
 
 
 @dataclass
@@ -65,6 +68,12 @@ class ClientCfg:
     # runs that learned, 6fa2933). frozen: they stay in eval mode (c8bab4d); with ResNet-18 the
     # vehicles then fail to learn even locally (loss stays at ln 2 on 2-class phases).
     norm_mode: str = "train"
+    # arrival: a vehicle re-estimates BatchNorm running statistics on its own (unlabeled) data when
+    # it receives a model, before using it; test vehicles do the same on their test chunk. Averaged
+    # BN statistics do not match averaged weights (learnability E2/E3: served 0.50 -> 0.92 recal).
+    # off: use the running statistics as aggregated.
+    bn_recalibration: str = "arrival"
+    bn_recalibration_batches: int = 50   # max batches of local data used for re-estimation
     optimizer: OptimizerCfg = field(default_factory=OptimizerCfg)
     delay: DelayCfg = field(default_factory=DelayCfg)
 
@@ -115,6 +124,9 @@ class LoraCfg:
     r: int = 8
     alpha: int = 16
     dropout: float = 0.05
+    # factors: mix lora_A and lora_B element-wise like every other weight
+    # product: mix the low-rank update B@A and re-factor it to rank r (exact best rank-r)
+    aggregation: str = "factors"
 
 
 @dataclass
@@ -177,6 +189,7 @@ class RuntimeCfg:
     num_classes: Optional[int] = None
     in_channels: Optional[int] = None
     input_size: Optional[int] = None
+    pretrained: Optional[bool] = None    # resolved from model.init
     git_commit: Optional[str] = None
     git_dirty: Optional[bool] = None
 
@@ -281,6 +294,9 @@ CHOICES: Dict[str, tuple] = {
     "aggregation.strategy": ("fedasync", "asyncfeded", "unweighted"),
     "scheduler.strategy": ("round_robin", "data_weighted", "loss_weighted"),
     "client.norm_mode": ("frozen", "train"),
+    "client.bn_recalibration": ("arrival", "off"),
+    "model.init": ("auto", "imagenet", "scratch"),
+    "adapters.lora.aggregation": ("factors", "product"),
     "eval.routing": ("oracle", "prototype", "both"),
     "eval.primary": ("oracle", "prototype"),
     "wb.mode": ("online", "offline", "disabled"),
@@ -426,6 +442,7 @@ def validate(cfg: DictConfig) -> None:
         "scenario.alpha": cfg.scenario.alpha,
         "scheduler.temperature": cfg.scheduler.temperature,
         "adapters.lora.r": cfg.adapters.lora.r,
+        "client.bn_recalibration_batches": cfg.client.bn_recalibration_batches,
     }
     errors += [f"{k}={v} must be > 0" for k, v in positives.items() if not v > 0]
 
@@ -452,8 +469,16 @@ def validate(cfg: DictConfig) -> None:
         errors.append(f"scenario.workload={cfg.scenario.workload!r} must be one of {sorted(_WORKLOAD_REGISTRY)}")
 
     from models import SUPPORTED_MODELS
+    from models import PRETRAINED_MODELS
     if cfg.model.name.lower() not in SUPPORTED_MODELS:
         errors.append(f"model.name={cfg.model.name!r} must be one of {list(SUPPORTED_MODELS)}")
+    elif cfg.model.init == "imagenet" and cfg.model.name.lower() not in PRETRAINED_MODELS:
+        errors.append(f"model.init=imagenet: '{cfg.model.name}' has no ImageNet weights "
+                      f"(available for {list(PRETRAINED_MODELS)})")
+
+    if cfg.adapters.lora.aggregation == "product" and cfg.aggregation.strategy != "fedasync":
+        errors.append("adapters.lora.aggregation=product needs aggregation.strategy=fedasync "
+                      "(it mixes B@A with the FedAsync weight)")
 
     if errors:
         raise ConfigError("[Config] Invalid configuration:\n" + "\n".join(f"  - {e}" for e in errors))
@@ -464,3 +489,13 @@ def to_plain_dict(node: Any) -> Dict[str, Any]:
     if OmegaConf.is_config(node):
         return OmegaConf.to_container(node, resolve=True)
     return dict(node or {})
+
+
+def resolve_pretrained(cfg: DictConfig) -> bool:
+    """Whether the model is built from ImageNet weights (model.init after resolving 'auto')."""
+    from models import PRETRAINED_MODELS
+    if cfg.model.init == "scratch":
+        return False
+    if cfg.model.init == "imagenet":
+        return True
+    return cfg.model.name.lower() in PRETRAINED_MODELS

@@ -3,7 +3,7 @@
 Shared by the async Ray worker and the sync Flower client so both run identical code.
 """
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 import numpy as np
 import torch
@@ -23,6 +23,50 @@ def load_arrays(model: torch.nn.Module, arrays: List[np.ndarray]) -> None:
 
 def model_arrays(model: torch.nn.Module) -> List[np.ndarray]:
     return [val.cpu().numpy() for _, val in model.state_dict().items()]
+
+
+def _batch_norms(model: torch.nn.Module) -> List[torch.nn.modules.batchnorm._BatchNorm]:
+    return [m for m in model.modules() if isinstance(m, torch.nn.modules.batchnorm._BatchNorm)]
+
+
+def recalibrate_bn(model: torch.nn.Module, batches: Iterable, device: torch.device, max_batches: Optional[int] = None) -> int:
+    """Re-estimates BatchNorm running statistics in place from unlabeled data.
+
+    Running stats are reset and recomputed as an exact (cumulative) average over the given batches,
+    with only the BatchNorm layers in train mode (dropout etc. stay off) and no gradient. Each
+    element of `batches` is a loader batch or an image tensor. Momentum and the model's train/eval
+    mode are restored afterwards. Returns the number of batches used (0 = model has no BatchNorm
+    or no data; then the statistics are left untouched)."""
+    bns = _batch_norms(model)
+    if not bns:
+        return 0
+    was_training = model.training
+    saved = [(bn, bn.momentum, bn.running_mean.clone(), bn.running_var.clone(), bn.num_batches_tracked.clone()) for bn in bns]
+    model.eval()
+    for bn in bns:
+        bn.reset_running_stats()
+        bn.momentum = None
+        bn.train()
+    used = 0
+    try:
+        with torch.no_grad():
+            for batch in batches:
+                if max_batches is not None and used >= max_batches:
+                    break
+                images = batch.to(device) if torch.is_tensor(batch) else unpack_batch(batch, device)[0]
+                if images is None or images.size(0) < 2:
+                    continue
+                model(images)
+                used += 1
+    finally:
+        for bn, momentum, mean, var, n in saved:
+            bn.momentum = momentum
+            if used == 0:
+                bn.running_mean.copy_(mean)
+                bn.running_var.copy_(var)
+                bn.num_batches_tracked.copy_(n)
+        model.train(was_training)
+    return used
 
 
 def local_train(

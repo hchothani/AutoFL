@@ -4,6 +4,7 @@ import inspect
 from omegaconf import DictConfig
 from models import get_model_class
 
+from utils.config import resolve_pretrained
 from utils.peft_utils import wrap_with_lora
 
 def create_model(cfg: DictConfig):
@@ -28,7 +29,8 @@ def create_model(cfg: DictConfig):
     available_kwargs = {
         "num_classes": num_classes,
         "in_channels": in_channels,
-        "input_size": input_size
+        "input_size": input_size,
+        "pretrained": resolve_pretrained(cfg),
     }
     
     # 4. DYNAMIC INSPECTION: 

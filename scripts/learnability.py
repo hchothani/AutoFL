@@ -13,7 +13,7 @@ Modes
   fedasync  E2  one global model, every upload mixed in whole (FedAsync, alpha=--alpha)
   bank          the framework: RSUServer (base + per-context adapters). Variants via overrides,
                 e.g. context.threshold=2 (force one context), base.mixing_alpha=..., adapters.lora.enabled=false
-                --lora-agg product: mix LoRA as the dense product B@A and re-factor by SVD (E4)
+                adapters.lora.aggregation=product: mix LoRA as the product B@A, re-factored to rank r (E4)
 
 Every evaluation reports
   served   accuracy of the model the RSU would hand out (bank: the context holding most uploads)
@@ -43,7 +43,7 @@ from flwr.common import Code, FitRes, Status, ndarrays_to_parameters, parameters
 
 from core.aggregation import make_strategy_factory  # noqa: E402
 from core.server import RSUServer  # noqa: E402
-from core.training import compute_prototype, load_arrays, local_train, model_arrays  # noqa: E402
+from core.training import compute_prototype, load_arrays, local_train, model_arrays, recalibrate_bn  # noqa: E402
 from utils.config import load_config, to_plain_dict  # noqa: E402
 from utils.data_loader import get_data_loaders, get_labels  # noqa: E402
 from utils.model_factory import get_model_fn  # noqa: E402
@@ -66,80 +66,11 @@ def accuracy(model, loader, device) -> float:
     return correct / max(total, 1)
 
 
-@torch.no_grad()
 def bn_recalibrated(model, loader, device, batches: int = 50):
     """Copy of `model` whose BatchNorm running stats are re-estimated from `loader` (labels unused)."""
     m = copy.deepcopy(model)
-    bns = [mod for mod in m.modules() if isinstance(mod, torch.nn.modules.batchnorm._BatchNorm)]
-    if not bns:
-        return m
-    for bn in bns:
-        bn.reset_running_stats()
-        bn.momentum = None  # cumulative average
-    m.train()
-    for i, batch in enumerate(loader):
-        if i >= batches:
-            break
-        x, _ = unpack_batch(batch, device)
-        if x is not None:
-            m(x)
+    recalibrate_bn(m, loader, device, batches)
     return m
-
-
-# ── LoRA product aggregation (E4) ─────────────────────────────────────────────
-
-def lora_pairs(keys):
-    """[(idx_A, idx_B)] positions (within `keys`) of matching lora_A / lora_B weights."""
-    pos = {k: i for i, k in enumerate(keys)}
-    pairs = []
-    for k, i in pos.items():
-        if "lora_A" in k:
-            kb = k.replace("lora_A", "lora_B")
-            if kb in pos:
-                pairs.append((i, pos[kb]))
-    return pairs
-
-
-def mix_lora_product(old, new, w, pairs):
-    """(1-w)*old + w*new for every array, except LoRA pairs: the dense update B@A is mixed and
-    re-factored to the same rank by SVD (split sqrt(S) between the factors)."""
-    out = [((1 - w) * o + w * n).astype(o.dtype) if np.issubdtype(o.dtype, np.floating) else n
-           for o, n in zip(old, new)]
-    for ia, ib in pairs:
-        A0, B0, A1, B1 = old[ia], old[ib], new[ia], new[ib]
-        r = A0.shape[0]
-        a_shape, b_shape = A0.shape, B0.shape
-        d0 = B0.reshape(b_shape[0], r) @ A0.reshape(r, -1)
-        d1 = B1.reshape(b_shape[0], r) @ A1.reshape(r, -1)
-        u, s, vt = np.linalg.svd((1 - w) * d0 + w * d1, full_matrices=False)
-        sq = np.sqrt(s[:r])
-        out[ib] = (u[:, :r] * sq).reshape(b_shape).astype(B0.dtype)
-        out[ia] = (sq[:, None] * vt[:r]).reshape(a_shape).astype(A0.dtype)
-    return out
-
-
-def install_product_aggregation(server: RSUServer, keys):
-    bank = server.adapters
-    adapter_keys = [keys[i] for i in bank.adapter_idx]
-    pairs = lora_pairs(adapter_keys)
-    print(f"[E4] LoRA product aggregation on {len(pairs)} LoRA pairs")
-    original = bank.update_adapter
-
-    def update_adapter(context, inc_adapter, staleness, num_examples, phase_samples):
-        if context not in bank.adapters:
-            return original(context, inc_adapter, staleness, num_examples, phase_samples)
-        st = bank.adapter_strategies[context]
-        st.total_samples = phase_samples
-        w = st.fedasync_mixing_alpha
-        if st.use_staleness:
-            w *= st.get_staleness_weight_coeff_fedasync_poly(t_diff=staleness)
-        if st.use_sample_weighing:
-            w *= st.get_sample_weight_coeff(num_examples)
-        old = parameters_to_ndarrays(bank.adapters[context])
-        bank.adapters[context] = ndarrays_to_parameters(mix_lora_product(old, inc_adapter, w, pairs))
-        return 0.0
-
-    bank.update_adapter = update_adapter
 
 
 # ── simulation ────────────────────────────────────────────────────────────────
@@ -163,7 +94,6 @@ def main():
     ap.add_argument("--eval-every", type=int, default=10)
     ap.add_argument("--alpha", type=float, default=0.9, help="fedasync mode: mixing alpha")
     ap.add_argument("--tdiff", type=float, default=None, help="fixed staleness seconds (default measured x W)")
-    ap.add_argument("--lora-agg", choices=("factors", "product"), default="factors")
     ap.add_argument("--out", default="outputs/learnability")
     ap.add_argument("--wandb", action="store_true")
     ap.add_argument("overrides", nargs="*")
@@ -181,7 +111,6 @@ def main():
         meta["num_classes"], meta["in_channels"], meta["input_size"])
     model_fn = get_model_fn(cfg)
     model = model_fn().to(device)
-    keys = list(model.state_dict().keys())
 
     P, V = args.phase, cfg.scenario.num_vehicles
     W = args.inflight or min(cfg.asynchronous.max_workers, V)
@@ -206,8 +135,6 @@ def main():
     server, strategy, global_arrays = None, None, None
     if args.mode == "bank":
         server = RSUServer(cfg, model, V, phase_total, verbose=False)
-        if args.lora_agg == "product":
-            install_product_aggregation(server, keys)
     elif args.mode == "fedasync":
         strategy = make_strategy_factory(cfg.aggregation, V)(phase_total[P], args.alpha)
         global_arrays = model_arrays(model)
@@ -279,7 +206,7 @@ def main():
 
     final = log[-1]
     summary = {"name": args.name, "mode": args.mode, "model": cfg.model.name, "workload": cfg.scenario.workload,
-               "phase": P, "chance": chance, "overrides": args.overrides, "lora_agg": args.lora_agg,
+               "phase": P, "chance": chance, "overrides": args.overrides,
                "alpha": args.alpha if args.mode == "fedasync" else None, "final": final, "log": log}
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)

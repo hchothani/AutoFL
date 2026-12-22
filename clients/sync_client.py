@@ -8,7 +8,7 @@ import torch.nn as nn
 from typing import Dict, List, Tuple
 import numpy as np
 
-from core.training import compute_prototype, local_train
+from core.training import compute_prototype, local_train, recalibrate_bn
 from utils.config import to_plain_dict
 from utils.seeding import derive_seed, seed_everything
 
@@ -51,6 +51,8 @@ class SyncSimulatedClient(fl.client.NumPyClient):
             time.sleep(download_delay)
             
         self.set_parameters(parameters)
+        if self.cfg.client.bn_recalibration == "arrival":
+            recalibrate_bn(self.model, active_train_loader, self.device, self.cfg.client.bn_recalibration_batches)
         num_examples = len(active_train_loader.dataset)
         avg_loss = local_train(self.model, active_train_loader, self.cfg.client.local_epochs,
                                self.optimizer_cfg, self.device, self.cfg.client.norm_mode)
@@ -76,6 +78,8 @@ class SyncSimulatedClient(fl.client.NumPyClient):
         active_test_loader = self.test_loaders[current_phase]
         
         self.set_parameters(parameters)
+        if self.cfg.client.bn_recalibration == "arrival":
+            recalibrate_bn(self.model, active_train_loader, self.device, self.cfg.client.bn_recalibration_batches)
         self.model.eval()
         criterion = nn.CrossEntropyLoss()
         
