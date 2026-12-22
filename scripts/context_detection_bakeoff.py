@@ -56,9 +56,9 @@ from utils.seeding import seed_everything  # noqa: E402
 K_SUB = 8
 RULES = {
     "cos_fixed": [None],
-    "cos_ratio": [1, 2, 4, 8],
-    "t2": [2, 4, 8, 16],
-    "coverage": [1, 2, 4, 8],
+    "cos_ratio": [1, 2, 4, 8, 16],
+    "t2": [2, 4, 8, 16, 32, 64],
+    "coverage": [0.25, 0.5, 1, 2],
 }
 
 
