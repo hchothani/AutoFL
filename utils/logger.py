@@ -26,7 +26,12 @@ def generate_run_name(cfg: DictConfig) -> str:
                 off = f"no_{on}"
             parts.append(on if val else off)
         elif key == "context.threshold":
-            parts.append(f"tau_{val}")
+            if OmegaConf.select(cfg, "context.rule") == "t2":
+                parts.append(f"t2_k{cfg.context.k:g}")
+            else:
+                parts.append(f"tau_{val}")
+            if OmegaConf.select(cfg, "context.signature") == "trained":
+                parts.append("sig_trained")
         elif key == "scenario.num_vehicles":
             parts.append(f"{val}v")
         elif key == "scenario.num_phases":

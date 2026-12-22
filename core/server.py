@@ -1,20 +1,27 @@
-"""RSUServer: what the road-side unit does on each vehicle upload and dispatch.
+"""RSUServer: what the road-side unit does on each vehicle arrival and upload.
 
+context.signature = pretrained (stateless vehicles, routing on arrival)
+    dispatch(vehicle, signature)
+        1. context identification from the arriving vehicle's fixed-encoder signature
+           (ContextBank.assign_signature): nearest context, or a new one
+        2. send shared base + that context's adapter; a context that has no adapter yet (opened by
+           a vehicle still in flight) is served the adapter of the nearest context that has one
     handle_update(vehicle, fit_res, phase, staleness)
-        1. context identification from the upload's prototype (ContextBank.assign)
-        2. split weights into base / adapter
-        3. mix into the shared base
-        4. mix into (or initialise) the context's adapter
-    params_for_dispatch(vehicle)
-        base + the adapter of the vehicle's last known context (vehicle memory; replaced by
-        prototype routing for stateless vehicles in roadmap step 4)
+        3. split weights into base / adapter
+        4. mix into the shared base
+        5. mix into (or initialise, for a new context) the adapter of the context chosen on arrival
+    The RSU keeps no per-vehicle memory: the only per-vehicle record is the in-flight job.
+
+context.signature = trained (legacy)
+    handle_update: context identification from the upload's trained-model prototype, then 3-5.
+    params_for_dispatch(vehicle): base + the adapter of the vehicle's last known context.
 
 Phase labels are passed in only for bookkeeping (evaluation / analysis), never for decisions.
 """
 
 import json
 from threading import Lock
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 from flwr.common import Parameters, parameters_to_ndarrays
@@ -22,6 +29,7 @@ from flwr.common import Parameters, parameters_to_ndarrays
 from core.adapter_bank import AdapterBank
 from core.aggregation import make_strategy_factory
 from core.context_bank import ContextBank
+from core.signature import Signature
 from utils.compression_utils import partition_model_indices
 from utils.evaluation import BankSnapshot
 
@@ -47,13 +55,21 @@ class RSUServer:
             lora_aggregation=cfg.adapters.lora.aggregation,
             keys=list(state.keys()),
         )
+        threshold = cfg.context.threshold
         self.contexts = ContextBank(
-            threshold=float(cfg.context.threshold),
+            threshold=None if isinstance(threshold, str) else float(threshold),
             ema=cfg.context.prototype.ema,
             num_phases=cfg.scenario.num_phases,
+            rule=cfg.context.rule,
+            k=cfg.context.k,
         )
-        # Server-side memory of each vehicle's last context (used for dispatch).
+        self.on_arrival = cfg.context.signature == "pretrained"
+        # legacy: server-side memory of each vehicle's last context (used for dispatch)
         self.vehicle_context: Dict[int, int] = {}
+        # on arrival: in-flight job -> (context, statistic, opened a new context?)
+        self.in_flight: Dict[int, Optional[Tuple[int, Optional[float], bool]]] = {}
+        # context without an adapter yet -> context whose adapter it is served with meanwhile
+        self.warm_start: Dict[int, int] = {}
 
     # ── per upload ─────────────────────────────────────────────────────────────
 
@@ -62,7 +78,17 @@ class RSUServer:
         proto_str = fit_res.metrics.get("prototype", None)
         with self.lock:
             # 1. Context identification
-            if proto_str is not None:
+            if self.on_arrival:
+                if vehicle not in self.in_flight:
+                    raise RuntimeError(f"Upload from vehicle {vehicle} without an arrival (dispatch) record")
+                job = self.in_flight.pop(vehicle)
+                if job is None:  # vehicle had no data: no update
+                    self.update_count += 1
+                    return -1
+                context, dist, is_new = job
+                self.contexts.record(context, phase, dist, is_new)
+                self.warm_start.pop(context, None)
+            elif proto_str is not None:
                 context, dist, is_new = self.contexts.assign(np.array(json.loads(proto_str), dtype=np.float32))
                 self._log_assignment(vehicle, context, dist, is_new)
                 self.vehicle_context[vehicle] = context
@@ -85,9 +111,38 @@ class RSUServer:
     # ── per dispatch ───────────────────────────────────────────────────────────
 
     def params_for_dispatch(self, vehicle: int) -> Parameters:
+        """Legacy dispatch: base + the adapter of the vehicle's last known context."""
         with self.lock:
             context = self.vehicle_context.get(vehicle, self.adapters.default_context())
             return self.adapters.compose(context)
+
+    def dispatch(self, vehicle: int, signature: Optional[Signature] = None) -> Tuple[Parameters, Optional[int]]:
+        """What an arriving vehicle receives. Returns (parameters, context or None for legacy)."""
+        if not self.on_arrival:
+            return self.params_for_dispatch(vehicle), None
+        if signature is None:
+            # A vehicle without data in this phase: nothing to identify, nothing it can contribute.
+            with self.lock:
+                self.in_flight[vehicle] = None
+                return self.adapters.compose(self.adapters.default_context()), None
+        with self.lock:
+            ranked = self.contexts.ranked(signature)
+            context, dist, is_new = self.contexts.assign_signature(signature)
+            self.in_flight[vehicle] = (context, dist, is_new)
+            served = context
+            if context not in self.adapters.adapters:
+                served = self.warm_start.get(context)
+                if served is None:
+                    with_adapter = [c for c, _ in ranked if c in self.adapters.adapters]
+                    served = with_adapter[0] if with_adapter else self.adapters.default_context()
+                    self.warm_start[context] = served
+            self._log_assignment(vehicle, context, dist, is_new)
+            return self.adapters.compose(served), context
+
+    def abandon(self, vehicle: int) -> None:
+        """A dispatched vehicle never uploaded (failure): forget its in-flight job."""
+        with self.lock:
+            self.in_flight.pop(vehicle, None)
 
     # ── state views ────────────────────────────────────────────────────────────
 
@@ -102,6 +157,9 @@ class RSUServer:
                 base=parameters_to_ndarrays(self.adapters.base),
                 adapters={c: parameters_to_ndarrays(a) for c, a in self.adapters.adapters.items()},
                 prototypes={c: p.copy() for c, p in self.contexts.prototypes.items()},
+                states={c: st.copy() for c, st in self.contexts.states.items()},
+                rule=self.contexts.rule,
+                warm_start=dict(self.warm_start),
                 phase_to_context={p: set(s) for p, s in self.contexts.phase_to_context.items()},
                 base_idx=self.adapters.base_idx,
                 lora_idx=self.adapters.adapter_idx,
@@ -126,6 +184,6 @@ class RSUServer:
         if dist is None:
             print(f"  [Context Bank] Vehicle {vehicle} established Initial Context {context}.")
         elif is_new:
-            print(f"  [Context Bank] Vehicle {vehicle} generated NEW Context {context} (Cos Dist: {dist:.3f})")
+            print(f"  [Context Bank] Vehicle {vehicle} generated NEW Context {context} ({self.contexts.rule}: {dist:.3f})")
         else:
-            print(f"  [Context Bank] Vehicle {vehicle} assigned Context {context} (Dist: {dist:.3f})")
+            print(f"  [Context Bank] Vehicle {vehicle} assigned Context {context} ({self.contexts.rule}: {dist:.3f})")

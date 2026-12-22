@@ -57,7 +57,10 @@ class TinyLoraNet(nn.Module):
 
 
 def make_cfg(overrides):
-    cfg = load_config(None, None, [f"scenario.num_phases={NUM_PHASES}", f"scenario.num_vehicles={NUM_VEHICLES}", *overrides])
+    # The pre-refactor code is the legacy upload-time path: trained-model prototypes, cosine rule.
+    legacy = ["context.signature=trained", "context.rule=cosine", "context.prototype.compression.enabled=false"]
+    cfg = load_config(None, None, [f"scenario.num_phases={NUM_PHASES}", f"scenario.num_vehicles={NUM_VEHICLES}",
+                                   *legacy, *overrides])
     cfg.context.threshold = float(cfg.context.threshold) if cfg.context.threshold != "auto" else 0.3
     return cfg
 

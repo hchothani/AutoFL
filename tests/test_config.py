@@ -152,11 +152,14 @@ def test_benchmark_config_matches_its_name_and_base(path):
 # ── run names ──────────────────────────────────────────────────────────────────
 
 def test_run_name_is_readable_and_pure():
-    cfg = load("context.threshold=0.3")
+    cfg = load()
     before = OmegaConf.to_container(cfg)
-    name = generate_run_name(cfg)
-    assert name == "cifar10-simple_cnn-5v-iid-tau_0.3-async-round_robin-no_comp-lora-5ph-s42"
+    assert generate_run_name(cfg) == "cifar10-simple_cnn-5v-iid-t2_k4-async-round_robin-comp-lora-5ph-s42"
     assert OmegaConf.to_container(cfg) == before
+    legacy = load("context.signature=trained", "context.rule=cosine", "context.threshold=0.3",
+                  "context.prototype.compression.enabled=false")
+    assert generate_run_name(legacy) == \
+        "cifar10-simple_cnn-5v-iid-tau_0.3-sig_trained-async-round_robin-no_comp-lora-5ph-s42"
 
 
 def test_norm_mode_flag():
@@ -186,3 +189,16 @@ def test_bn_recalibration_and_lora_aggregation_defaults():
     assert load("adapters.lora.aggregation=product").adapters.lora.aggregation == "product"
     with pytest.raises(ConfigError, match="aggregation.strategy=fedasync"):
         load("adapters.lora.aggregation=product", "aggregation.strategy=unweighted")
+
+
+def test_context_signature_and_rule_flags():
+    cfg = load()
+    assert (cfg.context.signature, cfg.context.rule, cfg.context.k) == ("pretrained", "t2", 4.0)
+    assert load("context.signature=trained", "context.rule=cosine").context.signature == "trained"
+    assert load("context.rule=cosine").context.rule == "cosine"  # fixed-encoder cosine ablation
+    with pytest.raises(ConfigError, match="context.rule=t2 needs context.signature=pretrained"):
+        load("context.signature=trained")
+    for bad, frag in (("context.signature=both", "context.signature"), ("context.rule=l2", "context.rule"),
+                      ("context.k=0", "context.k")):
+        with pytest.raises(ConfigError, match=frag):
+            load(bad)

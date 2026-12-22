@@ -114,8 +114,12 @@ def main():
     test_model = model_fn()
     print(f"[Model] Successfully initialized {cfg.model.name} for {cfg.runtime.num_classes} classes.")
 
-    # Context threshold (auto -> regression formula)
-    resolve_context_threshold(cfg, test_model, global_test_loaders, device)
+    # Context threshold (auto -> regression formula): only the cosine rule (and the sync runner) use it
+    if cfg.context.rule == "cosine" or cfg.mode == "sync":
+        resolve_context_threshold(cfg, test_model, global_test_loaders, device)
+    else:
+        print(f"[Context] signature={cfg.context.signature} rule={cfg.context.rule} k={cfg.context.k} "
+              f"(context.threshold unused)")
     del test_model
 
     # Run directory + full record of what ran (after threshold resolution, so tau is concrete)

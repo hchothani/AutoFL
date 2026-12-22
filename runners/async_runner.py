@@ -49,6 +49,7 @@ class AsyncWorkerActor:
         bn_recalibration_batches: int,
         delay_cfg: Dict[str, Any],
         compression_cfg: Dict[str, Any],
+        upload_prototype: bool,
         seed: int,
         deterministic: bool = False,
         device_str: str = "cuda:0",
@@ -68,12 +69,14 @@ class AsyncWorkerActor:
         self.min_delay = float(delay_cfg["min"])
         self.max_delay = float(delay_cfg["max"])
         self.compression_cfg = compression_cfg
+        self.upload_prototype = upload_prototype  # legacy context.signature=trained only
 
     def _delay(self) -> None:
         if self.simulate_delay:
             time.sleep(random.uniform(self.min_delay / 2, self.max_delay / 2))
 
-    def fit(self, vehicle: int, params: Any, start_timestamp: float, current_phase: int) -> Tuple[int, FitRes, int]:
+    def fit(self, vehicle: int, params: Any, start_timestamp: float, current_phase: int,
+            context: Optional[int] = None) -> Tuple[int, FitRes, int]:
         start_time = time.time()
         loader = self.train_loaders[vehicle][current_phase]
 
@@ -84,7 +87,8 @@ class AsyncWorkerActor:
         avg_loss = local_train(self.model, loader, self.local_epochs, self.optimizer_cfg, self.device, self.norm_mode)
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-        prototype = compute_prototype(self.model, loader, self.device, self.compression_cfg)
+        prototype = (compute_prototype(self.model, loader, self.device, self.compression_cfg)
+                     if self.upload_prototype else None)
         self._delay()  # upload
 
         new_params = model_arrays(self.model)
@@ -98,6 +102,8 @@ class AsyncWorkerActor:
             "start_timestamp": start_timestamp,
             "client_id": str(vehicle),
         }
+        if context is not None:
+            metrics["context"] = int(context)
         if prototype is not None:
             metrics["prototype"] = json.dumps(prototype.tolist())
 
@@ -175,6 +181,37 @@ def save_assignment_csv(path: Path, contexts: List[int], matrix: np.ndarray) -> 
 # Main simulation entrypoint
 # ──────────────────────────────────────────────────────────────────────────────
 
+def build_signatures(cfg, train_loaders, test_loaders, device, comp_dict):
+    """Fixed-encoder signatures of every (vehicle, phase) training set (un-augmented), and the
+    function that turns test-vehicle images into signatures for the evaluator."""
+    from core.signature import ContextEncoder, SignatureMaker, clean_transform, root_dataset
+
+    encoder = ContextEncoder(cfg.runtime.in_channels, cfg.runtime.input_size).to(device)
+    maker = SignatureMaker(comp_dict)
+    clean_tf = root_dataset(test_loaders[0].dataset).transform
+    batch = cfg.eval.batch_size
+    signatures = []
+    t0 = time.time()
+    with clean_transform(train_loaders[0][0].dataset, clean_tf):
+        for loaders in train_loaders:
+            row = []
+            for loader in loaders:
+                ds = loader.dataset if loader is not None else None
+                if ds is None or len(ds) < 2:
+                    row.append(None)
+                    continue
+                feats = encoder.features(torch.utils.data.DataLoader(ds, batch_size=batch, shuffle=False), device)
+                row.append(maker(feats))
+            signatures.append(row)
+    print(f"[Signatures] fixed-encoder signatures for {len(signatures)} vehicles x {len(signatures[0])} phases "
+          f"({time.time() - t0:.1f}s, dim {len(signatures[0][0].mu) if signatures[0][0] is not None else '?'})")
+
+    def signature_fn(images):
+        return maker(encoder.features(images.split(batch), device))
+
+    return signatures, signature_fn
+
+
 def run_async_simulation(
     cfg,
     model_fn,
@@ -194,6 +231,15 @@ def run_async_simulation(
         for p in range(num_phases)
     ]
 
+    # ── Vehicle data signatures (context.signature=pretrained) ────────────────
+    # The context encoder is fixed and a vehicle's data within a phase is fixed, so each
+    # (vehicle, phase) signature is computed once here: identical to computing it on every
+    # arrival (a ~0.1-0.5 s forward pass, not charged to the training clock).
+    on_arrival = cfg.context.signature == "pretrained"
+    vehicle_signatures, signature_fn = None, None
+    if on_arrival:
+        vehicle_signatures, signature_fn = build_signatures(cfg, train_loaders, global_test_loaders, device, comp_dict)
+
     # ── RSU state (method) ────────────────────────────────────────────────────
     global_model = model_fn().to(device)
     server = RSUServer(cfg, global_model, num_vehicles, phase_total_samples)
@@ -203,7 +249,7 @@ def run_async_simulation(
     # ── Evaluation ────────────────────────────────────────────────────────────
     eval_dict = {**to_plain_dict(cfg.eval), "seed": cfg.seed}
     evaluator = Evaluator(global_model, global_test_loaders, device, eval_dict, comp_dict,
-                          bn_recalibration=cfg.client.bn_recalibration)
+                          bn_recalibration=cfg.client.bn_recalibration, signature_fn=signature_fn)
     cl_trackers = {mode: CLTracker(num_phases) for mode in evaluator.modes}
     print(f"[Eval] Routing modes: {evaluator.modes} | primary: {evaluator.primary} "
           f"| test vehicle size: {evaluator.vehicle_size} | BN recalibration: {evaluator.bn_recalibration}")
@@ -266,6 +312,7 @@ def run_async_simulation(
             bn_recalibration_batches=cfg.client.bn_recalibration_batches,
             delay_cfg=to_plain_dict(cfg.client.delay),
             compression_cfg=comp_dict,
+            upload_prototype=not on_arrival,
             seed=derive_seed(cfg.seed, 1000 + worker_id),
             deterministic=cfg.deterministic,
             device_str=str(device),
@@ -280,7 +327,8 @@ def run_async_simulation(
             break
         vehicle = scheduler.next()
         print(f"  [Scheduler] Init Dispatch -> Assigned Vehicle {vehicle} to a generic worker.")
-        task = worker.fit.remote(vehicle, server.params_for_dispatch(vehicle), time.time(), current_phase=0)
+        params, ctx = server.dispatch(vehicle, vehicle_signatures[vehicle][0] if on_arrival else None)
+        task = worker.fit.remote(vehicle, params, time.time(), current_phase=0, context=ctx)
         active_tasks[task] = (worker, vehicle)
 
     # ── Main async event loop ─────────────────────────────────────────────────
@@ -302,6 +350,7 @@ def run_async_simulation(
             except Exception as e:
                 print(f"[Error] Vehicle {dispatched_vehicle} failed: {e}")
                 traceback.print_exc()
+                server.abandon(dispatched_vehicle)
                 scheduler.release(dispatched_vehicle)
 
             # Hand the freed worker the next vehicle
@@ -319,9 +368,9 @@ def run_async_simulation(
                           f"at t={elapsed:.1f}s\n{'='*50}\n")
                     current_global_phase = current_phase
 
-                new_task = worker.fit.remote(
-                    next_vehicle, server.params_for_dispatch(next_vehicle), time.time(), current_phase
-                )
+                params, ctx = server.dispatch(
+                    next_vehicle, vehicle_signatures[next_vehicle][current_phase] if on_arrival else None)
+                new_task = worker.fit.remote(next_vehicle, params, time.time(), current_phase, context=ctx)
                 active_tasks[new_task] = (worker, next_vehicle)
 
         # ── Periodic evaluation (excluded from the training clock) ─────────────

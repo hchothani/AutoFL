@@ -32,7 +32,7 @@ vehicle does when it receives a model. Averaged running statistics do not match 
 
 import math
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 import torch
@@ -60,6 +60,9 @@ class BankSnapshot:
     base_idx: List[int]
     lora_idx: List[int]
     total_len: int
+    states: Dict[int, Any] = field(default_factory=dict)      # ctx -> ContextState (signature path)
+    rule: str = "cosine"
+    warm_start: Dict[int, int] = field(default_factory=dict)  # ctx without adapter -> served adapter
 
     def default_ctx(self) -> Optional[int]:
         return max(self.adapters.keys()) if self.adapters else None
@@ -69,7 +72,7 @@ class BankSnapshot:
         if not self.adapters:
             return self.base
         if ctx not in self.adapters:
-            ctx = self.default_ctx()
+            ctx = self.warm_start.get(ctx, self.default_ctx())
         combined: List[Optional[np.ndarray]] = [None] * self.total_len
         for i, val in zip(self.base_idx, self.base):
             combined[i] = val
@@ -130,7 +133,11 @@ class Evaluator:
         eval_cfg: Optional[Dict[str, Any]] = None,
         comp_cfg: Optional[Dict[str, Any]] = None,
         bn_recalibration: str = "off",
+        signature_fn: Optional[Callable[[torch.Tensor], Any]] = None,
     ):
+        """signature_fn (context.signature=pretrained): images -> Signature from the fixed context
+        encoder. Prototype routing then routes each test vehicle by that signature, exactly as an
+        arriving training vehicle is routed, and evaluates it with the routed context only."""
         eval_cfg = eval_cfg or {}
         routing = str(eval_cfg.get("routing", "both")).lower()
         if routing == "both":
@@ -191,6 +198,14 @@ class Evaluator:
             ])
             self.num_vehicles.append(nv)
 
+        # Fixed-encoder signatures of every test vehicle (the encoder never changes: computed once).
+        self.signature_fn = signature_fn
+        self.test_signatures: List[List[Any]] = []
+        if signature_fn is not None:
+            for p, chunks in enumerate(self.vehicle_samples):
+                self.test_signatures.append([signature_fn(self.images[p][idx]) if idx.numel() else None
+                                             for idx in chunks])
+
     @property
     def num_phases(self) -> int:
         return len(self.labels)
@@ -212,13 +227,21 @@ class Evaluator:
                 feats.append(flatten_features(self._captured["f"]))
         return torch.cat(logits), (np.concatenate(feats) if want_features else None)
 
-    def _phase_outputs(self, p: int, want_features: bool) -> Tuple[torch.Tensor, Optional[np.ndarray]]:
-        """Logits of every test sample of phase p under the loaded model, and (optionally) each
+    def _phase_outputs(self, p: int, want_features: bool, vehicles: Optional[Set[int]] = None
+                       ) -> Tuple[torch.Tensor, Optional[np.ndarray]]:
+        """Logits of the test samples of phase p under the loaded model, and (optionally) each
         test vehicle's mean classifier-input feature. With bn_recalibration=arrival each test
-        vehicle first re-estimates the BN statistics on its own chunk."""
+        vehicle first re-estimates the BN statistics on its own chunk. `vehicles` restricts the
+        work to those test vehicles (other rows of the logits are left at zero)."""
         x = self.images[p]
         n, nv = x.size(0), self.num_vehicles[p]
         vehicle_feat: Optional[np.ndarray] = None
+        if vehicles is not None and self.bn_recalibration == "off":
+            idx = torch.cat([self.vehicle_samples[p][v] for v in sorted(vehicles)])
+            lv, _ = self._forward(x[idx], False)
+            logits = torch.zeros((n, lv.size(1)), dtype=lv.dtype, device=lv.device)
+            logits[idx] = lv
+            return logits, None
         if self.bn_recalibration == "off":
             logits, feats = self._forward(x, want_features)
             if want_features:
@@ -229,14 +252,14 @@ class Evaluator:
 
         logits = None
         for v, idx in enumerate(self.vehicle_samples[p]):
-            if idx.numel() == 0:
+            if idx.numel() == 0 or (vehicles is not None and v not in vehicles):
                 continue
             xv = x[idx]
             recalibrate_bn(self.model, xv.split(self.vehicle_size), self.device)
             self.model.eval()
             lv, fv = self._forward(xv, want_features)
             if logits is None:
-                logits = torch.empty((n, lv.size(1)), dtype=lv.dtype, device=lv.device)
+                logits = torch.zeros((n, lv.size(1)), dtype=lv.dtype, device=lv.device)
             logits[idx] = lv
             if want_features:
                 if vehicle_feat is None:
@@ -279,24 +302,60 @@ class Evaluator:
     def _compute_outputs(self, snap: BankSnapshot) -> Dict[Tuple[Any, int], Tuple[torch.Tensor, Optional[np.ndarray]]]:
         """(context, phase) -> (logits, per-vehicle features) for every pair a mode needs; each
         context's model is loaded once."""
-        need: Dict[Any, Dict[int, bool]] = {}
+        # need[k][p] = [want features, set of test vehicles or None for all]
+        need: Dict[Any, Dict[int, list]] = {}
+
+        def add(k, p, want_feat=False, vehicles=None):
+            entry = need.setdefault(k, {}).setdefault(p, [False, set()])
+            entry[0] = entry[0] or want_feat
+            if vehicles is None or entry[1] is None:
+                entry[1] = None
+            else:
+                entry[1] |= set(vehicles)
+
         if "oracle" in self.modes:
             for p in range(self.num_phases):
                 for k in self._oracle_contexts(snap, p):
-                    need.setdefault(k, {})[p] = False
+                    add(k, p)
+        self._routes = None
         if "prototype" in self.modes:
-            candidates = self._prototype_candidates(snap)
-            want_feat = len(candidates) > 1
-            for k in candidates:
-                for p in range(self.num_phases):
-                    need.setdefault(k, {})[p] = need.get(k, {}).get(p, False) or want_feat
+            if self.signature_fn is not None:
+                self._routes = self._signature_routes(snap)
+                for p, routed in enumerate(self._routes):
+                    for v, (k, _, _) in enumerate(routed):
+                        if self.vehicle_samples[p][v].numel():
+                            add(k, p, vehicles=[v])
+            else:
+                candidates = self._prototype_candidates(snap)
+                want_feat = len(candidates) > 1
+                for k in candidates:
+                    for p in range(self.num_phases):
+                        add(k, p, want_feat)
         outputs = {}
         for k in sorted(need, key=lambda c: (c is None, c)):
             self._load(snap.full_params(k))
             self.model.eval()
-            for p, want_feat in sorted(need[k].items()):
-                outputs[(k, p)] = self._phase_outputs(p, want_feat)
+            for p, (want_feat, vehicles) in sorted(need[k].items()):
+                outputs[(k, p)] = self._phase_outputs(p, want_feat, vehicles)
         return outputs
+
+    def _signature_routes(self, snap: BankSnapshot) -> List[List[Tuple[Any, float, float]]]:
+        """Per phase, per test vehicle: (routed context, statistic, margin to the runner-up)."""
+        from core.signature import statistic
+        routes = []
+        contexts = sorted(snap.states)
+        for sigs in self.test_signatures:
+            row = []
+            for sig in sigs:
+                if sig is None or not contexts:
+                    row.append((snap.default_ctx(), float("nan"), float("nan")))
+                    continue
+                stats = np.array([statistic(snap.rule, sig, snap.states[c]) for c in contexts])
+                order = np.argsort(stats)
+                margin = float(stats[order[1]] - stats[order[0]]) if len(order) > 1 else float("nan")
+                row.append((contexts[int(order[0])], float(stats[order[0]]), margin))
+            routes.append(row)
+        return routes
 
     @staticmethod
     def _summarise(phase_losses, phase_correct, phase_total) -> Tuple[float, Dict[str, float]]:
@@ -331,6 +390,8 @@ class Evaluator:
     # ── prototype routing (deployment-faithful) ──────────────────────────────
 
     def _eval_prototype(self, snap: BankSnapshot, outputs) -> Tuple[float, Dict[str, float]]:
+        if self._routes is not None:
+            return self._eval_signature_routing(snap, outputs)
         P = self.num_phases
         candidates = self._prototype_candidates(snap)
         route_by_signature = len(candidates) > 1
@@ -424,5 +485,56 @@ class Evaluator:
             metrics["dist_routed_mean"] = float(np.mean([r["dist_routed"] for r in records]))
             if seen:
                 metrics["dist_correct_mean"] = float(np.nanmean([r["dist_correct"] for r in seen]))
+        self.last_routing = records
+        return mean_loss, metrics
+
+    def _eval_signature_routing(self, snap: BankSnapshot, outputs) -> Tuple[float, Dict[str, float]]:
+        """Every test vehicle is routed by its fixed-encoder signature and scored with that context."""
+        P = self.num_phases
+        losses, n_correct, n_total = [0.0] * P, [0] * P, [0] * P
+        metrics: Dict[str, float] = {}
+        records: List[Dict[str, Any]] = []
+        usage: Dict[Any, int] = {}
+        newest = max(snap.states) if snap.states else None
+        routed_hits, routed_scored = 0, 0
+        for p in range(P):
+            labels = self.labels[p]
+            trained_ctx = snap.phase_to_context.get(p, set())
+            hits, scored = 0, 0
+            for v, (k, stat, margin) in enumerate(self._routes[p]):
+                idx = self.vehicle_samples[p][v]
+                if idx.numel() == 0:
+                    continue
+                logits = outputs[(k, p)][0][idx]
+                y = labels[idx]
+                c = int(logits.argmax(1).eq(y).sum().item())
+                n_correct[p] += c
+                n_total[p] += int(idx.numel())
+                losses[p] += F.cross_entropy(logits, y, reduction="sum").item()
+                usage[k] = usage.get(k, 0) + 1
+                hit = int(k in trained_ctx) if trained_ctx else -1
+                if trained_ctx:
+                    hits += hit
+                    scored += 1
+                records.append({"phase": p, "vehicle": v, "size": int(idx.numel()), "routed": k, "hit": hit,
+                                "routed_newest": int(k == newest), "dist_routed": stat, "margin": margin,
+                                "dist_correct": float("nan"), "acc_routed": c / idx.numel(),
+                                "acc_best": float("nan")})
+            if trained_ctx:
+                metrics[f"phase_{p}_routing_acc"] = hits / max(scored, 1)
+                routed_hits += hits
+                routed_scored += scored
+        mean_loss, acc_metrics = self._summarise(losses, n_correct, n_total)
+        metrics.update(acc_metrics)
+        if routed_scored:
+            metrics["routing_acc"] = routed_hits / routed_scored
+        metrics["contexts_used"] = float(len(usage))
+        metrics["routed_to_newest_frac"] = float(np.mean([r["routed_newest"] for r in records])) if records else 0.0
+        finite = [r["margin"] for r in records if np.isfinite(r["margin"])]
+        if finite:
+            metrics["routing_margin_mean"] = float(np.mean(finite))
+        stats = [r["dist_routed"] for r in records if np.isfinite(r["dist_routed"])]
+        if stats:
+            metrics["dist_routed_mean"] = float(np.mean(stats))
         self.last_routing = records
         return mean_loss, metrics

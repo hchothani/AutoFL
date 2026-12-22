@@ -151,7 +151,19 @@ class PrototypeCfg:
 
 @dataclass
 class ContextCfg:
-    threshold: Any = "auto"              # cosine-distance threshold: float in (0, 2] or "auto"
+    # pretrained: every vehicle describes its data with a fixed, frozen ImageNet ResNet-18 context
+    #   encoder on un-augmented data, and is routed to a context when it ARRIVES (stateless
+    #   vehicles: dispatch = shared base + that context's adapter; test vehicles route the same way).
+    # trained (legacy ablation): signature from the vehicle's own model after local training,
+    #   assigned on upload; dispatch uses the RSU's memory of each vehicle's last context.
+    signature: str = "pretrained"
+    # t2: two-sample t^2 between the vehicle's per-dimension feature mean/variance and the context's
+    #   pooled statistics (~1 for the same distribution); new context when > k. One constant for
+    #   every dataset/model (scripts/context_detection_bakeoff.py).
+    # cosine: cosine distance between mean signatures; new context when >= threshold.
+    rule: str = "t2"
+    k: float = 4.0
+    threshold: Any = "auto"              # rule=cosine only: float in (0, 2] or "auto" (regression formula)
     prototype: PrototypeCfg = field(default_factory=PrototypeCfg)
 
 
@@ -297,6 +309,8 @@ CHOICES: Dict[str, tuple] = {
     "client.bn_recalibration": ("arrival", "off"),
     "model.init": ("auto", "imagenet", "scratch"),
     "adapters.lora.aggregation": ("factors", "product"),
+    "context.signature": ("pretrained", "trained"),
+    "context.rule": ("t2", "cosine"),
     "eval.routing": ("oracle", "prototype", "both"),
     "eval.primary": ("oracle", "prototype"),
     "wb.mode": ("online", "offline", "disabled"),
@@ -443,6 +457,7 @@ def validate(cfg: DictConfig) -> None:
         "scheduler.temperature": cfg.scheduler.temperature,
         "adapters.lora.r": cfg.adapters.lora.r,
         "client.bn_recalibration_batches": cfg.client.bn_recalibration_batches,
+        "context.k": cfg.context.k,
     }
     errors += [f"{k}={v} must be > 0" for k, v in positives.items() if not v > 0]
 
@@ -475,6 +490,10 @@ def validate(cfg: DictConfig) -> None:
     elif cfg.model.init == "imagenet" and cfg.model.name.lower() not in PRETRAINED_MODELS:
         errors.append(f"model.init=imagenet: '{cfg.model.name}' has no ImageNet weights "
                       f"(available for {list(PRETRAINED_MODELS)})")
+
+    if cfg.context.rule == "t2" and cfg.context.signature != "pretrained":
+        errors.append("context.rule=t2 needs context.signature=pretrained (per-dimension statistics "
+                      "come from the fixed context encoder)")
 
     if cfg.adapters.lora.aggregation == "product" and cfg.aggregation.strategy != "fedasync":
         errors.append("adapters.lora.aggregation=product needs aggregation.strategy=fedasync "

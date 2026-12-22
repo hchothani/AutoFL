@@ -67,11 +67,14 @@ adapters:
     dropout: 0.05
 
 context:
-  threshold: auto        # cosine-distance threshold for a new context: number in (0, 2] or auto
+  signature: pretrained  # pretrained: fixed ImageNet ResNet-18 context encoder, routed on arrival (stateless) | trained: own trained model, assigned on upload (legacy)
+  rule: t2               # t2: two-sample t^2 on per-dim feature mean/var, new context if > k | cosine: mean-signature cosine distance vs threshold
+  k: 4.0                 # t2 threshold (same for every dataset / model)
+  threshold: auto        # cosine only: number in (0, 2] or auto (regression formula)
   prototype:
     ema: 0.9             # bank prototype <- 0.9 * old + 0.1 * incoming (then renormalised)
     compression:
-      enabled: false
+      enabled: true      # signatures in a fixed 84-d random projection of the 512-d features
       target_dim: 84     # projection only when feature dim > target_dim
       centering: true
       seed: 42           # fixed projection shared by every vehicle

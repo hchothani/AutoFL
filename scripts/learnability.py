@@ -99,7 +99,9 @@ def main():
     ap.add_argument("overrides", nargs="*")
     args = ap.parse_args()
 
-    cfg = load_config("config/config.yaml", args.exp, ["eval.routing=oracle", "eval.primary=oracle", *args.overrides])
+    cfg = load_config("config/config.yaml", args.exp, ["eval.routing=oracle", "eval.primary=oracle",
+                     # the learnability simulation uses the legacy upload-time assignment
+                     "context.signature=trained", "context.rule=cosine", *args.overrides])
     if cfg.context.threshold == "auto":
         cfg.context.threshold = 2.0 if args.mode == "bank" else 0.35
         print("[learnability] context.threshold=auto -> 2.0 (single context); pass a number to change")
