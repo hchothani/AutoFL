@@ -11,4 +11,4 @@ suite:
   splits: [iid, niid]
 
 wb:
-  group: benchmark_24_nocomp
+  group: benchmark24_Abhijaat_2

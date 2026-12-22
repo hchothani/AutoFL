@@ -33,7 +33,7 @@ context:
   threshold: auto
   target_proto_dim: 84
   compression:
-    enabled: false
+    enabled: true
     target_dim: 84
     centering: true
     seed: 42
@@ -75,14 +75,14 @@ async:
   simulate_delay: false
   min_delay: 0.5
   max_delay: 3.0
-  client_selection_strategy: normal
+  client_selection_strategy: round_robin
   loss_temperature: 0.5
 
 wb:
   entity: dashlab
   project: autofl-abhijaat
   mode: online
-  group: benchmark_24_nocomp
+  group: benchmark24_Abhijaat_2
   run_name_keys:
     - "dataset.workload"
     - "model.name"
