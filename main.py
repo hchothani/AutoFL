@@ -116,7 +116,8 @@ def main():
 
     if cfg.runtime.presets:
         print(f"[Config] Presets: {', '.join(cfg.runtime.presets)}")
-    print(f"[Method] context: {'on' if cfg.context.enabled else 'OFF (one shared adapter)'} | "
+    no_ctx = "OFF (one shared adapter)" if cfg.adapters.enabled else "OFF"
+    print(f"[Method] context: {'on' if cfg.context.enabled else no_ctx} | "
           f"adapters: {'base + per-context adapter' if cfg.adapters.enabled else 'OFF (one shared model)'} | "
           f"LoRA: {'on' if cfg.adapters.lora.enabled else 'off'} | BN recalibration: {cfg.client.bn_recalibration} | "
           f"scheduler: {cfg.scheduler.strategy}")
