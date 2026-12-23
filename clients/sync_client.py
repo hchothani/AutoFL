@@ -79,7 +79,9 @@ class SyncSimulatedClient(fl.client.NumPyClient):
         
         self.set_parameters(parameters)
         if self.cfg.client.bn_recalibration == "arrival":
-            recalibrate_bn(self.model, active_train_loader, self.device, self.cfg.client.bn_recalibration_batches)
+            # re-estimate on the vehicle's own (unlabeled) training data, as in fit()
+            recalibrate_bn(self.model, self.train_loaders[current_phase], self.device,
+                           self.cfg.client.bn_recalibration_batches)
         self.model.eval()
         criterion = nn.CrossEntropyLoss()
         
