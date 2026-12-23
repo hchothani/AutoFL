@@ -1,0 +1,5 @@
+# Ablation: idle vehicles are dispatched uniformly at random instead of round-robin. Only matters when
+# the vehicle pool is larger than asynchronous.max_workers (with 5 vehicles and 5 workers every
+# vehicle is always in flight and the order is irrelevant).
+scheduler:
+  strategy: random

@@ -44,8 +44,8 @@ def test_cli_overrides_apply():
 
 def test_parse_cli_finds_experiment_with_or_without_extension():
     for name in ("simple_cnn_cifar10_5c_iid", "simple_cnn_cifar10_5c_iid.yaml"):
-        exp, ov = parse_cli(["--config-path", str(BENCH_DIR), "--config-name", name, "seed=3"])
-        assert exp.endswith("simple_cnn_cifar10_5c_iid.yaml") and ov == ["seed=3"]
+        exp, ov, presets = parse_cli(["--config-path", str(BENCH_DIR), "--config-name", name, "seed=3"])
+        assert exp.endswith("simple_cnn_cifar10_5c_iid.yaml") and ov == ["seed=3"] and presets == []
     with pytest.raises(ConfigError, match="not found"):
         parse_cli(["--config-path", str(BENCH_DIR), "--config-name", "nope"])
 
@@ -61,7 +61,6 @@ def test_parse_cli_finds_experiment_with_or_without_extension():
     ("context.compression.enabled=true", "context.prototype.compression"),
     ("async.waiting_interval=5", "asynchronous.eval_interval"),
     ("client.learning_rate=0.1", "client.optimizer.lr"),
-    ("context.enabled=false", "never read"),
     ("latency.enabled=true", "not wired"),
 ])
 def test_legacy_cli_keys_are_rejected_with_pointer(override, replacement):

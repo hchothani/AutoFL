@@ -1,0 +1,5 @@
+# Ablation: no LoRA. The per-context adapter is only the classifier head + normalisation layers;
+# the convolution/linear weights are all shared base.
+adapters:
+  lora:
+    enabled: false

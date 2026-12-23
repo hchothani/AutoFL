@@ -10,6 +10,9 @@ _BOOL_LABELS = {
     "aggregation.sample_weighting": ("sw", "no_sw"),
     "client.delay.enabled": ("delay", "no_delay"),
     "deterministic": ("det", "nondet"),
+    "context.enabled": ("ctx", "no_ctx"),
+    "adapters.enabled": ("adapt", "no_adapt"),
+    "context.prototype.normalize": ("pnorm", "no_pnorm"),
 }
 
 
@@ -40,4 +43,8 @@ def generate_run_name(cfg: DictConfig) -> str:
             parts.append(f"s{val}")
         else:
             parts.append(str(val))
+    # Presets (method ablations) always show, so runs of one experiment never share a name
+    presets = OmegaConf.select(cfg, "runtime.presets") or []
+    if presets:
+        parts.append("pre_" + "+".join(presets))
     return "-".join(parts)

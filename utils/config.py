@@ -4,7 +4,12 @@ utils/config.py
 Typed configuration schema, loader and validation for AutoFL.
 
 Load order (later wins):
-    schema defaults  ->  config/config.yaml  ->  --config-path/--config-name file  ->  CLI key=value
+    schema defaults  ->  config/config.yaml  ->  --config-path/--config-name file
+                     ->  --preset name[,name...] (config/presets/<name>.yaml, in order)  ->  CLI key=value
+
+Presets are method ablations: they may only touch the method's own keys (PRESET_KEYS), never the
+scenario, model architecture, evaluation, budget or logging, so a preset run is always comparable to
+the full method on the same experiment config.
 
 Guarantees:
   * Unknown keys and typos fail at startup (OmegaConf struct mode on a dataclass schema).
@@ -131,6 +136,10 @@ class LoraCfg:
 
 @dataclass
 class AdaptersCfg:
+    # true: the model is split into a shared base + one adapter (LoRA + head + norm layers) per context.
+    # false (ablation / plain FedAsync): no split; the whole model is one shared model mixed at
+    #   base.mixing_alpha. Needs context.enabled=false (contexts would have nothing to select).
+    enabled: bool = True
     mixing_alpha: float = 0.9            # FedAsync mixing rate of a context adapter
     lora: LoraCfg = field(default_factory=LoraCfg)
 
@@ -146,6 +155,10 @@ class CompressionCfg:
 @dataclass
 class PrototypeCfg:
     ema: float = 0.9                     # bank prototype <- ema * old + (1 - ema) * incoming
+    # true: prototypes are L2-normalised on receipt and the EMA prototype is renormalised after each
+    # merge. false (ablation): raw vectors. Cosine distance itself is scale-free, so this only changes
+    # how the EMA weights prototypes of different norms; rule=cosine only (t2 does not use prototypes).
+    normalize: bool = True
     compression: CompressionCfg = field(default_factory=CompressionCfg)
 
 
@@ -156,6 +169,9 @@ class ContextCfg:
     #   vehicles: dispatch = shared base + that context's adapter; test vehicles route the same way).
     # trained (legacy ablation): signature from the vehicle's own model after local training,
     #   assigned on upload; dispatch uses the RSU's memory of each vehicle's last context.
+    # false (ablation): no context identification; every vehicle (and test vehicle) uses context 0,
+    #   i.e. one shared adapter on top of the shared base.
+    enabled: bool = True
     signature: str = "pretrained"
     # t2: two-sample t^2 between the vehicle's per-dimension feature mean/variance and the context's
     #   pooled statistics (~1 for the same distribution); new context when > k. One constant for
@@ -172,12 +188,16 @@ class EvalCfg:
     routing: str = "both"                # oracle | prototype | both
     primary: str = "prototype"           # oracle | prototype (must be enabled by routing)
     vehicle_size: int = 200              # unlabeled samples per test vehicle
+    # Oracle mode, phase trained into several contexts: how their outputs are combined.
+    # l2: mean of L2-normalised logits | raw: mean of raw logits | top: only the context that received
+    # most of the phase's training uploads (no ensemble). Prototype mode never ensembles.
+    oracle_ensemble: str = "l2"
     batch_size: int = 128
 
 
 @dataclass
 class SchedulerCfg:
-    strategy: str = "round_robin"        # round_robin | data_weighted | loss_weighted
+    strategy: str = "round_robin"        # round_robin | random | data_weighted | loss_weighted
     temperature: float = 0.5             # softmax temperature for loss_weighted
 
 
@@ -202,6 +222,7 @@ class RuntimeCfg:
     in_channels: Optional[int] = None
     input_size: Optional[int] = None
     pretrained: Optional[bool] = None    # resolved from model.init
+    presets: List[str] = field(default_factory=list)  # --preset names applied (set by the loader)
     git_commit: Optional[str] = None
     git_dirty: Optional[bool] = None
 
@@ -264,7 +285,6 @@ LEGACY_KEYS: Dict[str, str] = {
     "dataset.in_channels": "runtime.in_channels (filled automatically from the workload)",
     "dataset.input_size": "runtime.input_size (filled automatically from the workload)",
     "dataset.*": "scenario.*",
-    "context.enabled": "removed: it was never read (routing always ran); a real flag returns in step 3",
     "context.target_proto_dim": _REMOVED,
     "context.compression.*": "context.prototype.compression.*",
     "context.auto_threshold": "context.threshold: auto",
@@ -304,7 +324,7 @@ CHOICES: Dict[str, tuple] = {
     "scenario.split": ("iid", "niid"),
     "client.optimizer.name": ("sgd",),
     "aggregation.strategy": ("fedasync", "asyncfeded", "unweighted"),
-    "scheduler.strategy": ("round_robin", "data_weighted", "loss_weighted"),
+    "scheduler.strategy": ("round_robin", "random", "data_weighted", "loss_weighted"),
     "client.norm_mode": ("frozen", "train"),
     "client.bn_recalibration": ("arrival", "off"),
     "model.init": ("auto", "imagenet", "scratch"),
@@ -313,8 +333,25 @@ CHOICES: Dict[str, tuple] = {
     "context.rule": ("t2", "cosine"),
     "eval.routing": ("oracle", "prototype", "both"),
     "eval.primary": ("oracle", "prototype"),
+    "eval.oracle_ensemble": ("l2", "raw", "top"),
     "wb.mode": ("online", "offline", "disabled"),
 }
+
+
+# Keys a preset may set (prefix match). Everything else is fixed by the experiment config.
+PRESET_KEYS = (
+    "mode",
+    "model.init",
+    "client.bn_recalibration",
+    "client.norm_mode",
+    "aggregation.",
+    "base.",
+    "adapters.",
+    "context.",
+    "scheduler.",
+)
+
+PRESET_DIR = "config/presets"
 
 
 class ConfigError(ValueError):
@@ -364,8 +401,18 @@ def _load_yaml(path: str) -> Dict[str, Any]:
 
 
 def parse_cli(argv: List[str]) -> tuple:
-    """Returns (experiment_yaml_path or None, list of key=value overrides)."""
+    """Returns (experiment_yaml_path or None, key=value overrides, preset names).
+
+    Presets: --preset a,b  or  --preset a --preset b  (applied in the order given)."""
     exp_path = None
+    presets: List[str] = []
+    for i, arg in enumerate(argv):
+        if arg == "--preset":
+            if i + 1 >= len(argv) or argv[i + 1].startswith("--"):
+                raise ConfigError("[Config] --preset needs a name (see config/presets/)")
+            presets += [n for n in argv[i + 1].split(",") if n]
+        elif arg.startswith("--preset="):
+            presets += [n for n in arg.split("=", 1)[1].split(",") if n]
     if "--config-path" in argv and "--config-name" in argv:
         cfg_dir = argv[argv.index("--config-path") + 1]
         name = argv[argv.index("--config-name") + 1]
@@ -374,13 +421,36 @@ def parse_cli(argv: List[str]) -> tuple:
         if not os.path.isfile(exp_path):
             raise ConfigError(f"[Config] Experiment config not found: {exp_path}")
     overrides = [a for a in argv if "=" in a and not a.startswith("--")]
-    return exp_path, overrides
+    return exp_path, overrides, presets
+
+
+def available_presets(preset_dir: str = PRESET_DIR) -> List[str]:
+    if not os.path.isdir(preset_dir):
+        return []
+    return sorted(f[:-5] for f in os.listdir(preset_dir) if f.endswith(".yaml"))
+
+
+def _load_preset(name: str, preset_dir: str) -> Dict[str, Any]:
+    path = os.path.join(preset_dir, f"{name}.yaml")
+    if not os.path.isfile(path):
+        raise ConfigError(f"[Config] Unknown preset '{name}'. Available: {available_presets(preset_dir)}")
+    data = _load_yaml(path)
+    label = f"preset '{name}'"
+    _check_source(data, label)
+    outside = [k for k in _flat_keys(data) if k and not any(
+        k == p or (p.endswith(".") and k.startswith(p)) or k.startswith(p + ".") for p in PRESET_KEYS)]
+    if outside:
+        raise ConfigError(f"[Config] {label} sets keys outside the method ({', '.join(outside)}); presets may "
+                          f"only set {list(PRESET_KEYS)} so that runs stay comparable")
+    return data
 
 
 def load_config(
     base_path: Optional[str] = "config/config.yaml",
     exp_path: Optional[str] = None,
     overrides: Optional[List[str]] = None,
+    presets: Optional[List[str]] = None,
+    preset_dir: str = PRESET_DIR,
 ) -> DictConfig:
     """Builds the validated config. Raises ConfigError with a readable message on any problem."""
     layers = []
@@ -389,6 +459,8 @@ def load_config(
             data = _load_yaml(path)
             _check_source(data, f"{label} '{path}'")
             layers.append((data, f"{label} '{path}'"))
+    for name in presets or []:
+        layers.append((_load_preset(name, preset_dir), f"preset '{name}'"))
     if overrides:
         cli = OmegaConf.to_container(OmegaConf.from_dotlist(list(overrides)))
         _check_source(cli, "command-line overrides")
@@ -403,13 +475,14 @@ def load_config(
         except ValidationError as e:
             raise ConfigError(f"[Config] Invalid value in {label} for '{e.full_key}': {e.msg}") from None
 
+    cfg.runtime.presets = list(presets or [])
     validate(cfg)
     return cfg
 
 
 def load_config_from_argv(argv: Optional[List[str]] = None) -> DictConfig:
-    exp_path, overrides = parse_cli(list(sys.argv[1:] if argv is None else argv))
-    return load_config("config/config.yaml", exp_path, overrides)
+    exp_path, overrides, presets = parse_cli(list(sys.argv[1:] if argv is None else argv))
+    return load_config("config/config.yaml", exp_path, overrides, presets)
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -494,6 +567,16 @@ def validate(cfg: DictConfig) -> None:
     if cfg.context.rule == "t2" and cfg.context.signature != "pretrained":
         errors.append("context.rule=t2 needs context.signature=pretrained (per-dimension statistics "
                       "come from the fixed context encoder)")
+
+    if not cfg.adapters.enabled and cfg.context.enabled:
+        errors.append("adapters.enabled=false needs context.enabled=false (without per-context adapters "
+                      "there is nothing for a context to select)")
+    if not cfg.adapters.enabled and cfg.adapters.lora.aggregation == "product":
+        errors.append("adapters.lora.aggregation=product needs adapters.enabled=true (LoRA pairs are mixed "
+                      "as part of the adapter)")
+    if not cfg.context.prototype.normalize and cfg.context.rule == "t2":
+        errors.append("context.prototype.normalize=false has no effect with context.rule=t2 (t2 uses the "
+                      "pooled feature statistics, not prototypes); use it with context.rule=cosine")
 
     if cfg.adapters.lora.aggregation == "product" and cfg.aggregation.strategy != "fedasync":
         errors.append("adapters.lora.aggregation=product needs aggregation.strategy=fedasync "

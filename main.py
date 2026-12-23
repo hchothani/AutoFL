@@ -114,12 +114,25 @@ def main():
     test_model = model_fn()
     print(f"[Model] Successfully initialized {cfg.model.name} for {cfg.runtime.num_classes} classes.")
 
-    # Context threshold (auto -> regression formula): only the cosine rule (and the sync runner) use it
-    if cfg.context.rule == "cosine" or cfg.mode == "sync":
+    if cfg.runtime.presets:
+        print(f"[Config] Presets: {', '.join(cfg.runtime.presets)}")
+    print(f"[Method] context: {'on' if cfg.context.enabled else 'OFF (one shared adapter)'} | "
+          f"adapters: {'base + per-context adapter' if cfg.adapters.enabled else 'OFF (one shared model)'} | "
+          f"LoRA: {'on' if cfg.adapters.lora.enabled else 'off'} | BN recalibration: {cfg.client.bn_recalibration} | "
+          f"scheduler: {cfg.scheduler.strategy}")
+    if cfg.mode == "sync":
+        print("[Method] mode=sync runs Flower FedAvg on the whole model: context, adapters, base/adapter mixing "
+              "and scheduler settings are not used by the sync runner yet (roadmap step 8).")
+
+    # Context threshold (auto -> regression formula): only the cosine rule (and the sync runner's
+    # context log) use it, and only when contexts are identified at all
+    if cfg.context.enabled and (cfg.context.rule == "cosine" or cfg.mode == "sync"):
         resolve_context_threshold(cfg, test_model, global_test_loaders, device)
-    else:
+    elif cfg.context.enabled:
         print(f"[Context] signature={cfg.context.signature} rule={cfg.context.rule} k={cfg.context.k} "
               f"(context.threshold unused)")
+    else:
+        print("[Context] disabled (context.enabled=false): every vehicle uses context 0")
     del test_model
 
     # Run directory + full record of what ran (after threshold resolution, so tau is concrete)

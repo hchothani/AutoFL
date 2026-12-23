@@ -61,9 +61,11 @@ def server_normalize(proto: np.ndarray) -> np.ndarray:
     return proto / norm if norm > 1e-8 else proto
 
 
-def finalize_prototype(raw_proto: np.ndarray, comp_cfg: Optional[Dict[str, Any]]) -> np.ndarray:
-    """Full client + server pipeline: the vector that is compared against the context bank."""
-    return server_normalize(client_transform(raw_proto, comp_cfg))
+def finalize_prototype(raw_proto: np.ndarray, comp_cfg: Optional[Dict[str, Any]], normalize: bool = True) -> np.ndarray:
+    """Full client + server pipeline: the vector that is compared against the context bank.
+    normalize=False (context.prototype.normalize ablation) skips the server's L2 normalisation."""
+    proto = client_transform(raw_proto, comp_cfg)
+    return server_normalize(proto) if normalize else np.asarray(proto, dtype=np.float32)
 
 
 def cosine_distance(vec_a: np.ndarray, vec_b: np.ndarray) -> float:

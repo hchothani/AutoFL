@@ -11,6 +11,12 @@ Two entry points:
                           nearest context (distance < threshold; EMA update on the unit sphere) or
                           used to open a new context. Nothing here uses phase labels for decisions;
 phases are only *recorded* (phase_to_context, assignment counts) for evaluation and analysis.
+
+Ablations:
+  enabled=False    (context.enabled)            every signature / prototype goes to context 0
+                                                (the statistic is still computed, for logging only)
+  normalize=False  (context.prototype.normalize) legacy path: raw prototypes, no renormalisation
+                                                after the EMA merge (rule=cosine)
 """
 
 from typing import Dict, List, Optional, Set, Tuple
@@ -22,7 +28,8 @@ from utils.prototypes import cosine_distance, server_normalize
 
 
 class ContextBank:
-    def __init__(self, threshold: float, ema: float, num_phases: int, rule: str = "cosine", k: float = 4.0):
+    def __init__(self, threshold: float, ema: float, num_phases: int, rule: str = "cosine", k: float = 4.0,
+                 enabled: bool = True, normalize: bool = True):
         if rule not in ("cosine", "t2"):
             raise ValueError(f"Unknown context rule '{rule}'")
         self.threshold = float(threshold) if threshold is not None else float("nan")
@@ -30,6 +37,8 @@ class ContextBank:
         self.num_phases = num_phases
         self.rule = rule
         self.k = float(k)
+        self.enabled = bool(enabled)
+        self.normalize = bool(normalize)
         self.prototypes: Dict[int, np.ndarray] = {}        # legacy path (assign)
         self.states: Dict[int, ContextState] = {}          # signature path (assign_signature)
         self.next_id = 0
@@ -58,9 +67,11 @@ class ContextBank:
         if not ranked:
             return self._open_state(sig), None, True
         ctx, stat = ranked[0]
-        if self.is_novel(stat):
+        if not self.enabled:
+            ctx, stat = 0, dict(ranked)[0]
+        elif self.is_novel(stat):
             return self._open_state(sig), stat, True
-        self.states[ctx].merge(sig, self.ema)
+        self.states[ctx].merge(sig, self.ema, self.normalize)
         return ctx, stat, False
 
     def _open_state(self, sig: Signature) -> int:
@@ -73,7 +84,7 @@ class ContextBank:
 
     def assign(self, prototype: np.ndarray) -> Tuple[int, Optional[float], bool]:
         """Training-time assignment. Returns (context, min distance or None, is_new)."""
-        proto = server_normalize(np.asarray(prototype, dtype=np.float32))
+        proto = self._receive(prototype)
 
         if not self.prototypes:
             return self._open(proto), None, True
@@ -82,11 +93,13 @@ class ContextBank:
         distances = [cosine_distance(proto, self.prototypes[k]) for k in keys]
         min_dist = min(distances)
         closest = keys[distances.index(min_dist)]
+        if not self.enabled:
+            closest, min_dist = 0, distances[keys.index(0)]
 
-        if min_dist < self.threshold:
+        if min_dist < self.threshold or not self.enabled:
             updated = self.ema * self.prototypes[closest] + (1.0 - self.ema) * proto
             norm = np.linalg.norm(updated)
-            self.prototypes[closest] = updated / norm if norm > 1e-8 else updated
+            self.prototypes[closest] = updated / norm if self.normalize and norm > 1e-8 else updated
             return closest, min_dist, False
         return self._open(proto), min_dist, True
 
@@ -94,7 +107,7 @@ class ContextBank:
         """Lookup only: nearest context, never creates or updates one (None if the bank is empty)."""
         if not self.prototypes:
             return None
-        proto = server_normalize(np.asarray(prototype, dtype=np.float32))
+        proto = self._receive(prototype)
         keys = list(self.prototypes.keys())
         return keys[int(np.argmin([cosine_distance(proto, self.prototypes[k]) for k in keys]))]
 
@@ -123,6 +136,10 @@ class ContextBank:
         for (c, p), n in self.assignment_counts.items():
             mat[contexts.index(c), p] = n
         return contexts, mat
+
+    def _receive(self, prototype: np.ndarray) -> np.ndarray:
+        proto = np.asarray(prototype, dtype=np.float32)
+        return server_normalize(proto) if self.normalize else proto
 
     def _open(self, proto: np.ndarray) -> int:
         ctx = self.next_id

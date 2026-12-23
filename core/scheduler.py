@@ -9,7 +9,7 @@ from typing import Dict, List
 
 
 class VehicleScheduler:
-    STRATEGIES = ("round_robin", "data_weighted", "loss_weighted")
+    STRATEGIES = ("round_robin", "random", "data_weighted", "loss_weighted")
 
     def __init__(self, strategy: str, num_vehicles: int, temperature: float = 1.0):
         if strategy not in self.STRATEGIES:
@@ -29,6 +29,8 @@ class VehicleScheduler:
             raise ValueError("No vehicles available to schedule.")
         if self.strategy == "round_robin":
             selected = self.available.pop(0)
+        elif self.strategy == "random":  # uniform over idle vehicles (round-robin ablation)
+            selected = self.available.pop(random.randrange(len(self.available)))
         else:
             if self.strategy == "data_weighted":
                 weights = [self.registry[c]["data"] for c in self.available]

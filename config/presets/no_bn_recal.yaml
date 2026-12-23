@@ -1,0 +1,4 @@
+# Ablation: no BatchNorm re-estimation on arrival. Vehicles and test vehicles use the aggregated
+# running statistics as they are (no effect on models without BatchNorm, e.g. simple_cnn).
+client:
+  bn_recalibration: "off"

@@ -17,6 +17,9 @@ context.signature = trained (legacy)
     params_for_dispatch(vehicle): base + the adapter of the vehicle's last known context.
 
 Phase labels are passed in only for bookkeeping (evaluation / analysis), never for decisions.
+
+Ablations: context.enabled=false (ContextBank sends everything to context 0); adapters.enabled=false
+(no base/adapter split: the whole model is the shared "base", mixed at base.mixing_alpha).
 """
 
 import json
@@ -43,7 +46,10 @@ class RSUServer:
 
         state = model.state_dict()
         init_arrays = [val.cpu().numpy() for val in state.values()]
-        base_idx, adapter_idx = partition_model_indices(model)
+        if cfg.adapters.enabled:
+            base_idx, adapter_idx = partition_model_indices(model)
+        else:
+            base_idx, adapter_idx = list(range(len(init_arrays))), []
         self.adapters = AdapterBank(
             init_arrays=init_arrays,
             base_idx=base_idx,
@@ -62,6 +68,8 @@ class RSUServer:
             num_phases=cfg.scenario.num_phases,
             rule=cfg.context.rule,
             k=cfg.context.k,
+            enabled=cfg.context.enabled,
+            normalize=cfg.context.prototype.normalize,
         )
         self.on_arrival = cfg.context.signature == "pretrained"
         # legacy: server-side memory of each vehicle's last context (used for dispatch)
@@ -161,6 +169,7 @@ class RSUServer:
                 rule=self.contexts.rule,
                 warm_start=dict(self.warm_start),
                 phase_to_context={p: set(s) for p, s in self.contexts.phase_to_context.items()},
+                assignment_counts=dict(self.contexts.assignment_counts),
                 base_idx=self.adapters.base_idx,
                 lora_idx=self.adapters.adapter_idx,
                 total_len=self.adapters.total_len,

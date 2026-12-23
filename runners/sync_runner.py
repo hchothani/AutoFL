@@ -24,8 +24,9 @@ class ContextAwareFedAvg(fl.server.strategy.FedAvg):
     """FedAvg that logs prototype-based context assignments. The assignments are NOT used for
     aggregation or evaluation yet (the sync counterpart of the full method is roadmap step 8)."""
 
-    def __init__(self, *args, context_threshold: float, prototype_ema: float, **kwargs):
+    def __init__(self, *args, context_threshold: float, prototype_ema: float, log_contexts: bool = True, **kwargs):
         super().__init__(*args, **kwargs)
+        self.log_contexts = log_contexts  # context.enabled=false: plain FedAvg, no context log
         self.server_context_prototypes = []
         self.context_distance_threshold = context_threshold
         self.prototype_ema = prototype_ema
@@ -36,7 +37,7 @@ class ContextAwareFedAvg(fl.server.strategy.FedAvg):
         # Fixed order (by vehicle id): results arrive in completion order, and both the context
         # bank and FedAvg's floating-point sum depend on order, which made same-seed runs differ.
         results = sorted(results, key=lambda r: int(r[1].metrics.get("client_id", 0)))
-        for client_proxy, fit_res in results:
+        for client_proxy, fit_res in (results if self.log_contexts else []):
             cid = fit_res.metrics.get("client_id")
             proto_str = fit_res.metrics.get("prototype", None)
             
@@ -185,8 +186,9 @@ def run_sync_simulation(cfg, model_fn, train_loaders, test_loaders, global_test_
         evaluate_fn=evaluate_fn,
         on_fit_config_fn=on_fit_config_fn,
         on_evaluate_config_fn=on_fit_config_fn,
-        context_threshold=float(cfg.context.threshold),
+        context_threshold=float(cfg.context.threshold) if cfg.context.enabled else float("nan"),
         prototype_ema=cfg.context.prototype.ema,
+        log_contexts=cfg.context.enabled,
     )
 
     # 3. Client Factory

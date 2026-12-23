@@ -1,0 +1,6 @@
+# Ablation (old design only): raw, un-normalised prototypes in the context bank. Applies to the
+# cosine rule; combine with trained_signature (--preset trained_signature,no_prototype_norm) or
+# cosine_rule.
+context:
+  prototype:
+    normalize: false

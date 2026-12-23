@@ -63,6 +63,7 @@ class BankSnapshot:
     states: Dict[int, Any] = field(default_factory=dict)      # ctx -> ContextState (signature path)
     rule: str = "cosine"
     warm_start: Dict[int, int] = field(default_factory=dict)  # ctx without adapter -> served adapter
+    assignment_counts: Dict[Tuple[int, int], int] = field(default_factory=dict)  # (ctx, phase) -> uploads
 
     def default_ctx(self) -> Optional[int]:
         return max(self.adapters.keys()) if self.adapters else None
@@ -161,6 +162,9 @@ class Evaluator:
         self.vehicle_size = int(eval_cfg.get("vehicle_size", 200))
         if self.vehicle_size < 1:
             raise ValueError("eval.vehicle_size must be >= 1")
+        self.oracle_ensemble = str(eval_cfg.get("oracle_ensemble", "l2")).lower()
+        if self.oracle_ensemble not in ("l2", "raw", "top"):
+            raise ValueError(f"eval.oracle_ensemble must be l2, raw or top, got '{self.oracle_ensemble}'")
 
         # Per-test-vehicle routing records from the last prototype evaluation (diagnostics only).
         self.last_routing: List[Dict[str, Any]] = []
@@ -292,7 +296,11 @@ class Evaluator:
         return results
 
     def _oracle_contexts(self, snap: BankSnapshot, p: int) -> List[Any]:
-        return sorted(snap.phase_to_context.get(p) or {snap.default_ctx()})
+        contexts = sorted(snap.phase_to_context.get(p) or {snap.default_ctx()})
+        if self.oracle_ensemble == "top" and len(contexts) > 1:
+            # the context that received most of phase p's training uploads (lowest id on ties)
+            contexts = [max(contexts, key=lambda c: (snap.assignment_counts.get((c, p), 0), -c))]
+        return contexts
 
     def _prototype_candidates(self, snap: BankSnapshot) -> List[Any]:
         candidates = sorted(c for c in snap.prototypes if not snap.adapters or c in snap.adapters)
@@ -379,9 +387,11 @@ class Evaluator:
             contexts = self._oracle_contexts(snap, p)
             if len(contexts) == 1:
                 logits = outputs[(contexts[0], p)][0]
-            else:
+            elif self.oracle_ensemble == "l2":
                 # Ensemble: average of L2-normalised logits across the phase's contexts.
                 logits = sum(F.normalize(outputs[(k, p)][0], p=2, dim=1, eps=1e-8) for k in contexts) / len(contexts)
+            else:  # raw
+                logits = sum(outputs[(k, p)][0] for k in contexts) / len(contexts)
             losses[p] = F.cross_entropy(logits, labels, reduction="sum").item()
             correct[p] = int(logits.argmax(1).eq(labels).sum().item())
             total[p] = int(labels.size(0))

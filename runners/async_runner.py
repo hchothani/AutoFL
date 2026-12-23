@@ -187,7 +187,7 @@ def build_signatures(cfg, train_loaders, test_loaders, device, comp_dict):
     from core.signature import ContextEncoder, SignatureMaker, clean_transform, root_dataset
 
     encoder = ContextEncoder(cfg.runtime.in_channels, cfg.runtime.input_size).to(device)
-    maker = SignatureMaker(comp_dict)
+    maker = SignatureMaker(comp_dict, normalize=cfg.context.prototype.normalize)
     clean_tf = root_dataset(test_loaders[0].dataset).transform
     batch = cfg.eval.batch_size
     signatures = []
@@ -252,7 +252,8 @@ def run_async_simulation(
                           bn_recalibration=cfg.client.bn_recalibration, signature_fn=signature_fn)
     cl_trackers = {mode: CLTracker(num_phases) for mode in evaluator.modes}
     print(f"[Eval] Routing modes: {evaluator.modes} | primary: {evaluator.primary} "
-          f"| test vehicle size: {evaluator.vehicle_size} | BN recalibration: {evaluator.bn_recalibration}")
+          f"| test vehicle size: {evaluator.vehicle_size} | BN recalibration: {evaluator.bn_recalibration} "
+          f"| oracle ensemble: {evaluator.oracle_ensemble}")
 
     def flatten_results(results, phase_for_cl: Optional[int]) -> Tuple[float, float, Dict[str, float]]:
         """Adds CL metrics per mode and flattens to W&B keys.

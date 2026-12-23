@@ -103,8 +103,9 @@ class Signature:
 class SignatureMaker:
     """Turns per-sample encoder features into a Signature (projection fixed by compression.seed)."""
 
-    def __init__(self, comp_cfg: Optional[Dict[str, Any]], feature_dim: int = 512):
+    def __init__(self, comp_cfg: Optional[Dict[str, Any]], feature_dim: int = 512, normalize: bool = True):
         self.comp_cfg = dict(comp_cfg or {})
+        self.normalize = normalize  # context.prototype.normalize: unit-norm prototype (rule=cosine)
         self.W = None
         if self.comp_cfg.get("enabled", False) and feature_dim > self.comp_cfg.get("target_dim", 84):
             self.W = get_orthogonal_projection_matrix(feature_dim, self.comp_cfg["target_dim"],
@@ -117,7 +118,7 @@ class SignatureMaker:
             n=int(len(X)),
             mu=Z.mean(0),
             var=Z.var(0),
-            proto=finalize_prototype(X.mean(0), self.comp_cfg).astype(np.float64),
+            proto=finalize_prototype(X.mean(0), self.comp_cfg, self.normalize).astype(np.float64),
         )
 
 
@@ -131,19 +132,19 @@ class ContextState:
     n: float
     s1: np.ndarray       # sum of x
     s2: np.ndarray       # sum of x^2
-    proto: np.ndarray    # unit-norm EMA prototype (rule=cosine)
+    proto: np.ndarray    # EMA prototype (rule=cosine); unit-norm unless context.prototype.normalize=false
 
     @classmethod
     def from_signature(cls, sig: Signature) -> "ContextState":
         return cls(n=float(sig.n), s1=sig.mu * sig.n, s2=(sig.var + sig.mu ** 2) * sig.n, proto=sig.proto.copy())
 
-    def merge(self, sig: Signature, ema: float) -> None:
+    def merge(self, sig: Signature, ema: float, normalize: bool = True) -> None:
         self.n += sig.n
         self.s1 = self.s1 + sig.mu * sig.n
         self.s2 = self.s2 + (sig.var + sig.mu ** 2) * sig.n
         p = ema * self.proto + (1.0 - ema) * sig.proto
         norm = np.linalg.norm(p)
-        self.proto = p / norm if norm > 1e-12 else p
+        self.proto = p / norm if normalize and norm > 1e-12 else p
 
     def copy(self) -> "ContextState":
         return ContextState(self.n, self.s1.copy(), self.s2.copy(), self.proto.copy())

@@ -1,0 +1,6 @@
+# Ablation: keep the fixed context encoder, but decide novelty by cosine distance between mean
+# signatures against a fixed threshold instead of the t^2 statistic. 0.35 is the value the old auto
+# formula produced (step 3a); the bake-off showed fixed thresholds collapse to one context.
+context:
+  rule: cosine
+  threshold: 0.35

@@ -59,6 +59,7 @@ base:
   mixing_alpha: 0.1      # shared backbone: slow
 
 adapters:
+  enabled: true          # false (ablation): no base/adapter split, one shared model mixed at base.mixing_alpha (needs context.enabled=false)
   mixing_alpha: 0.9      # per-context adapter (LoRA + classifier head + norm layers): fast
   lora:
     enabled: true        # wraps every Linear and non-depthwise Conv2d
@@ -67,12 +68,14 @@ adapters:
     dropout: 0.05
 
 context:
+  enabled: true          # false (ablation): no context identification, every vehicle uses context 0 (one shared adapter)
   signature: pretrained  # pretrained: fixed ImageNet ResNet-18 context encoder, routed on arrival (stateless) | trained: own trained model, assigned on upload (legacy)
   rule: t2               # t2: two-sample t^2 on per-dim feature mean/var, new context if > k | cosine: mean-signature cosine distance vs threshold
   k: 4.0                 # t2 threshold (same for every dataset / model)
   threshold: auto        # cosine only: number in (0, 2] or auto (regression formula)
   prototype:
     ema: 0.9             # bank prototype <- 0.9 * old + 0.1 * incoming (then renormalised)
+    normalize: true      # L2-normalise prototypes on receipt and after each EMA merge (rule=cosine only)
     compression:
       enabled: true      # signatures in a fixed 84-d random projection of the 512-d features
       target_dim: 84     # projection only when feature dim > target_dim
@@ -80,7 +83,7 @@ context:
       seed: 42           # fixed projection shared by every vehicle
 
 scheduler:
-  strategy: round_robin  # round_robin | data_weighted | loss_weighted
+  strategy: round_robin  # round_robin | random | data_weighted | loss_weighted
   temperature: 0.5       # loss_weighted softmax temperature
 
 # Evaluation: how test data is matched to a context adapter (see utils/evaluation.py)
@@ -94,6 +97,7 @@ eval:
   routing: both
   primary: prototype
   vehicle_size: 200      # unlabeled samples per test vehicle (prototype routing)
+  oracle_ensemble: l2    # oracle, phase spread over several contexts: l2 (mean of L2-normalised logits) | raw | top (most-trained context only)
   batch_size: 128
 
 logging:

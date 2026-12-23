@@ -1,0 +1,3 @@
+# The full AutoFL method: identical to the defaults in config/config.yaml (named for symmetry in
+# ablation tables; applying it changes nothing).
+{}

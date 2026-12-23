@@ -1,0 +1,11 @@
+# Baseline: plain FedAsync (Xie et al., 2019) in our scenario. One model, no base/adapter split,
+# no contexts, no LoRA; every upload is mixed into the whole model with the same staleness-decayed
+# rate. base.mixing_alpha 0.6 is the paper's setting; step 11 tunes it per scenario.
+context:
+  enabled: false
+adapters:
+  enabled: false
+  lora:
+    enabled: false
+base:
+  mixing_alpha: 0.6

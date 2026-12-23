@@ -1,0 +1,5 @@
+# Ablation: signatures in the full 512-d encoder space instead of the fixed 84-d random projection.
+context:
+  prototype:
+    compression:
+      enabled: false

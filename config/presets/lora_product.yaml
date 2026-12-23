@@ -1,0 +1,5 @@
+# Variant: mix LoRA adapters as the low-rank product B@A (re-factored to rank r) instead of mixing
+# the A and B factors element-wise.
+adapters:
+  lora:
+    aggregation: product

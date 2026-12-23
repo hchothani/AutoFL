@@ -1,0 +1,7 @@
+# Ablation: the previous design. Context signatures come from each vehicle's own trained model, are
+# compared by cosine distance against an auto threshold, and assigned on upload (the RSU remembers
+# each vehicle's last context for dispatch).
+context:
+  signature: trained
+  rule: cosine
+  threshold: auto

@@ -1,0 +1,9 @@
+# Baseline: synchronous FedAvg (Flower) over the same vehicles and phases. One model, no contexts,
+# no adapters, no LoRA. (The synchronous version of the full method is roadmap step 8.)
+mode: sync
+context:
+  enabled: false
+adapters:
+  enabled: false
+  lora:
+    enabled: false

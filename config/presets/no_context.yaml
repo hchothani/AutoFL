@@ -1,0 +1,4 @@
+# Ablation: no context identification. Shared base + ONE adapter that every vehicle trains and every
+# test vehicle uses. Isolates the value of the per-context adapter bank.
+context:
+  enabled: false

@@ -1,0 +1,4 @@
+# Ablation: random initialisation instead of ImageNet weights (no effect on simple_cnn, which has
+# none). The context encoder is unaffected: it is always the frozen ImageNet ResNet-18.
+model:
+  init: scratch
