@@ -112,7 +112,7 @@ def test_invalid_configs_fail_with_readable_message(override, fragment):
 
 def test_eval_primary_must_be_enabled():
     with pytest.raises(ConfigError, match="eval.primary"):
-        load("eval.routing=oracle", "eval.primary=prototype")
+        load("eval.routing=oracle", "eval.primary=routed")
     assert load("eval.routing=oracle", "eval.primary=oracle").eval.primary == "oracle"
 
 

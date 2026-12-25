@@ -154,11 +154,11 @@ def test_test_vehicles_are_routed_by_signature_to_the_right_context():
     for phase in range(2):
         x = torch.tensor(sample(phase, 400, seed=50 + phase), dtype=torch.float32)
         loaders.append(DataLoader(TensorDataset(x, torch.full((400,), phase)), batch_size=64))
-    cfg = {"routing": "both", "primary": "prototype", "vehicle_size": 100, "batch_size": 64, "seed": 0}
+    cfg = {"routing": "both", "primary": "routed", "vehicle_size": 100, "batch_size": 64, "seed": 0}
     ev = Evaluator(model, loaders, torch.device("cpu"), cfg,
                    signature_fn=lambda imgs: MAKER(imgs.cpu().double().numpy()))
     res = ev.evaluate(server.snapshot())
-    proto = res["prototype"][1]
-    assert proto["accuracy"] == 1.0 and proto["routing_acc"] == 1.0
+    routed = res["routed"][1]
+    assert routed["accuracy"] == 1.0 and routed["hit_rate"] == 1.0
     assert res["oracle"][1]["accuracy"] == 1.0
     assert {r["routed"] for r in ev.last_routing if r["phase"] == 1} == {1}

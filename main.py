@@ -28,6 +28,7 @@ from omegaconf import OmegaConf
 from utils.config import ConfigError, load_config_from_argv, resolve_pretrained
 from utils.data_loader import get_data_loaders
 from utils.logger import generate_run_name
+from utils.run_log import capture_output
 from utils.model_factory import get_model_fn
 from utils.seeding import seed_everything
 from utils.threshold_utils import resolve_context_threshold
@@ -58,6 +59,7 @@ def prepare_run_directory(cfg) -> Path:
 
 
 def main():
+    tees = capture_output()  # stdout/stderr -> also <run_dir>/stdout.log once the run directory exists
     print("=" * 60)
     print("AutoFL: Federated Learning Simulation")
     print("=" * 60)
@@ -138,6 +140,8 @@ def main():
 
     # Run directory + full record of what ran (after threshold resolution, so tau is concrete)
     run_dir = prepare_run_directory(cfg)
+    for tee in tees:
+        tee.attach(run_dir / "stdout.log")
     OmegaConf.save(cfg, run_dir / "config.yaml", resolve=True)
     print("Configuration:\n" + OmegaConf.to_yaml(cfg))
     print(f"[Run] Output directory: {run_dir}")
@@ -176,22 +180,15 @@ def main():
         print("\n[Router] Launching Synchronous Simulation...")
         results = run_sync_simulation(**runner_args)
 
-    safe_results = {
-        "final_loss": float(results["final_loss"]),
-        "final_accuracy": float(results["final_accuracy"]),
-        "total_updates": int(results["total_updates"]),
-        "elapsed_time": float(results["elapsed_time"]),
-    }
-    # Per-routing-mode results from the async evaluator (oracle / prototype)
-    for key, value in results.items():
-        if key.startswith("final_") and key not in safe_results and value is not None:
-            safe_results[key] = float(value)
-    if "eval_primary" in results:
-        safe_results["eval_primary"] = str(results["eval_primary"])
-
-    results_path = run_dir / f"{cfg.mode}_results.yaml"
-    OmegaConf.save(OmegaConf.create(safe_results), results_path)
-    print(f"\nResults saved to: {results_path}")
+    # Final evaluation (final/* keys, see METRICS.md), unfiltered
+    results = {k: (float(v) if isinstance(v, (int, float)) else v) for k, v in results.items()}
+    results_path = run_dir / "results.yaml"
+    OmegaConf.save(OmegaConf.create(results), results_path)
+    if "final/eval/accuracy" in results:
+        print(f"\n[Final] eval/accuracy {results['final/eval/accuracy']:.4f}"
+              + (f" | eval/oracle/accuracy {results['final/eval/oracle/accuracy']:.4f}"
+                 if "final/eval/oracle/accuracy" in results else ""))
+    print(f"Results saved to: {results_path}")
 
     if ray.is_initialized():
         print("\n[Cleanup] Shutting down Ray cluster")

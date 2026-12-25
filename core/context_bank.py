@@ -118,15 +118,16 @@ class ContextBank:
         self.upload_log.append((context, phase, distance, is_new))
 
     def upload_distance_stats(self) -> Dict[str, float]:
-        """Mean distance of merged uploads to their context, and of context-opening uploads to the
-        nearest existing context. The training-side reference for test-vehicle distances."""
+        """Mean statistic (t2 or cosine distance) of uploads that joined a context, and of uploads
+        that opened one (to the nearest existing context). The training-side reference for the
+        test vehicles' routing/stat_mean."""
         merged = [d for _, _, d, new in self.upload_log if not new and d is not None]
         opened = [d for _, _, d, new in self.upload_log if new and d is not None]
         out = {}
         if merged:
-            out["merge_dist_mean"] = float(np.mean(merged))
+            out["upload_stat_merged_mean"] = float(np.mean(merged))
         if opened:
-            out["open_dist_mean"] = float(np.mean(opened))
+            out["upload_stat_opened_mean"] = float(np.mean(opened))
         return out
 
     def assignment_matrix(self) -> Tuple[List[int], np.ndarray]:

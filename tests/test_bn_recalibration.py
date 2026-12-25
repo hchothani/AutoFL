@@ -55,7 +55,7 @@ def _snapshot(model):
                         base_idx=list(range(len(arrays))), lora_idx=[], total_len=len(arrays))
 
 
-@pytest.mark.parametrize("mode", ["oracle", "prototype"])
+@pytest.mark.parametrize("mode", ["oracle", "routed"])
 def test_test_vehicles_recalibrate_on_their_own_chunk(mode):
     """Aggregated running stats that do not match the data break the eval-mode model; with
     arrival recalibration every test vehicle normalises with its own chunk's statistics."""

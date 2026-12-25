@@ -9,9 +9,10 @@ import numpy as np
 
 import flwr as fl
 import torch
-import wandb
 
 from clients.sync_client import SyncSimulatedClient
+from utils.evaluation import CLTracker
+from utils.run_log import RunLog, eval_rows
 from utils.seeding import derive_seed, seed_everything
 
 def calculate_cosine_distance(vec_a: np.ndarray, vec_b: np.ndarray) -> float:
@@ -27,6 +28,7 @@ class ContextAwareFedAvg(fl.server.strategy.FedAvg):
     def __init__(self, *args, context_threshold: float, prototype_ema: float, log_contexts: bool = True, **kwargs):
         super().__init__(*args, **kwargs)
         self.log_contexts = log_contexts  # context.enabled=false: plain FedAvg, no context log
+        self.last_fit_loss = None         # sample-weighted mean vehicle training loss of the last round
         self.server_context_prototypes = []
         self.context_distance_threshold = context_threshold
         self.prototype_ema = prototype_ema
@@ -37,6 +39,9 @@ class ContextAwareFedAvg(fl.server.strategy.FedAvg):
         # Fixed order (by vehicle id): results arrive in completion order, and both the context
         # bank and FedAvg's floating-point sum depend on order, which made same-seed runs differ.
         results = sorted(results, key=lambda r: int(r[1].metrics.get("client_id", 0)))
+        weighted = [(r.metrics["loss"], r.num_examples) for _, r in results if "loss" in r.metrics]
+        if weighted:
+            self.last_fit_loss = sum(l * n for l, n in weighted) / max(sum(n for _, n in weighted), 1)
         for client_proxy, fit_res in (results if self.log_contexts else []):
             cid = fit_res.metrics.get("client_id")
             proto_str = fit_res.metrics.get("prototype", None)
@@ -72,9 +77,10 @@ def run_sync_simulation(cfg, model_fn, train_loaders, test_loaders, global_test_
     num_phases = cfg.scenario.num_phases
     rounds_per_phase = max(1, num_rounds // num_phases)
 
-    phase_max_accs = [0.0] * num_phases
-    initial_phase_acc = [None] * num_phases
-    seen_phases = set()
+    # Single model: evaluated as one mode, "global" (eval/global/..., headline eval/accuracy)
+    runlog = RunLog(run_dir, wandb_enabled)
+    tracker = {"global": CLTracker(num_phases)}
+    strategy_ref = {}
 
     print(f"\n[Sync Runner] Initializing synchronous simulation for {num_rounds} rounds...")
 
@@ -121,45 +127,22 @@ def run_sync_simulation(cfg, model_fn, train_loaders, test_loaders, global_test_
         avg_loss = total_phases_loss / len(global_test_loaders)
         avg_accuracy = total_correct / max(total_total, 1)
 
-        if server_round == 0 or initial_phase_acc[0] is None:
-            for p in range(num_phases):
-                initial_phase_acc[p] = phase_accuracies[p]
-        seen_phases.add(current_phase) 
-        phase_max_accs[current_phase] = max(phase_max_accs[current_phase], phase_accuracies[current_phase])
-
-        bwt, fwt = 0.0, 0.0
-        
-        # Calculate BWT (Average performance drop on past tasks)
-        if current_phase > 0:
-            bwt = sum(phase_accuracies[p] - phase_max_accs[p] for p in range(current_phase)) / current_phase
-            
-        # Calculate FWT (Zero-shot improvement on future tasks vs initial init)
-        if current_phase < num_phases - 1:
-            fwt = sum(phase_accuracies[p] - initial_phase_acc[p] for p in range(current_phase + 1, num_phases)) / (num_phases - current_phase - 1)
-
-        # Calculate Average Seen Accuracy
-        avg_seen_acc = sum(phase_accuracies[p] for p in seen_phases) / len(seen_phases)
-
-        metrics_dict["bwt"] = bwt
-        metrics_dict["fwt"] = fwt
-        metrics_dict["avg_seen_acc"] = avg_seen_acc
-        
         elapsed_time = time.time() - start_time
-        
         print(f"[Phase: {current_phase}][Round {server_round} | {elapsed_time:.1f}] Global Eval - Loss: {avg_loss:.4f}, Accuracy: {avg_accuracy:.4f}")
-        
-        log_dict = {
-            "sync/loss": avg_loss,
-            "sync/accuracy": avg_accuracy,
-            "sync/round": server_round,
-            "sync/elapsed_time": elapsed_time
-        }
-        if num_phases > 1:
-            for k, v in metrics_dict.items():
-                log_dict[f"sync/{k}"] = v
-        if wandb_enabled:
-            wandb.log(log_dict, step=server_round)
 
+        results = {"global": (avg_loss, {"accuracy": avg_accuracy, **metrics_dict})}
+        log_dict = eval_rows(results, "global", tracker if server_round > 0 else None,
+                             current_phase if server_round > 0 else None, num_phases)
+        log_dict.update({
+            "train/round": float(server_round),
+            "train/time": elapsed_time,
+            "train/phase": float(current_phase),
+            "train/uploads": float(server_round * int(num_clients * cfg.synchronous.fraction_fit)),
+        })
+        strategy = strategy_ref.get("strategy")
+        if server_round > 0 and strategy is not None and strategy.last_fit_loss is not None:
+            log_dict["train/loss"] = float(strategy.last_fit_loss)
+        runlog.log(log_dict, step=server_round)
         return avg_loss, log_dict
 
     # Setup Contextual Configuration
@@ -190,6 +173,7 @@ def run_sync_simulation(cfg, model_fn, train_loaders, test_loaders, global_test_
         prototype_ema=cfg.context.prototype.ema,
         log_contexts=cfg.context.enabled,
     )
+    strategy_ref["strategy"] = strategy
 
     # 3. Client Factory
     def client_fn(cid: str) -> fl.client.Client:
@@ -218,13 +202,6 @@ def run_sync_simulation(cfg, model_fn, train_loaders, test_loaders, global_test_
     total_elapsed = time.time() - start_time
     print(f"\n[Sync Runner] Simulation Complete in {total_elapsed:.1f}s")
     
-    # 5. Extract Final Metrics
-    final_loss = history.losses_centralized[-1][1] if history.losses_centralized else 0.0
-    final_acc = history.metrics_centralized.get("sync/accuracy", [(0, 0.0)])[-1][1] if history.metrics_centralized else 0.0
-
-    return {
-        "final_loss": final_loss,
-        "final_accuracy": final_acc,
-        "total_updates": num_rounds * int(num_clients * cfg.synchronous.fraction_fit),
-        "elapsed_time": total_elapsed,
-    }
+    # 5. Final metrics: the last round's evaluation (Flower evaluates after every round)
+    final_row = {k: v for k, v in runlog.rows[-1].items() if k != "step"} if runlog.rows else {}
+    return runlog.final(final_row)

@@ -185,8 +185,8 @@ class ContextCfg:
 
 @dataclass
 class EvalCfg:
-    routing: str = "both"                # oracle | prototype | both
-    primary: str = "prototype"           # oracle | prototype (must be enabled by routing)
+    routing: str = "both"                # oracle | routed | both
+    primary: str = "routed"              # oracle | routed (must be enabled by routing): the headline eval/accuracy
     vehicle_size: int = 200              # unlabeled samples per test vehicle
     # Oracle mode, phase trained into several contexts: how their outputs are combined.
     # l2: mean of L2-normalised logits | raw: mean of raw logits | top: only the context that received
@@ -331,8 +331,8 @@ CHOICES: Dict[str, tuple] = {
     "adapters.lora.aggregation": ("factors", "product"),
     "context.signature": ("pretrained", "trained"),
     "context.rule": ("t2", "cosine"),
-    "eval.routing": ("oracle", "prototype", "both"),
-    "eval.primary": ("oracle", "prototype"),
+    "eval.routing": ("oracle", "routed", "both"),
+    "eval.primary": ("oracle", "routed"),
     "eval.oracle_ensemble": ("l2", "raw", "top"),
     "wb.mode": ("online", "offline", "disabled"),
 }
@@ -492,9 +492,12 @@ def load_config_from_argv(argv: Optional[List[str]] = None) -> DictConfig:
 def validate(cfg: DictConfig) -> None:
     errors: List[str] = []
 
+    renamed_values = {("eval.routing", "prototype"): "routed", ("eval.primary", "prototype"): "routed"}
     for key, allowed in CHOICES.items():
         val = OmegaConf.select(cfg, key)
-        if val not in allowed:
+        if (key, val) in renamed_values:
+            errors.append(f"{key}={val!r} was renamed to {renamed_values[(key, val)]!r}")
+        elif val not in allowed:
             errors.append(f"{key}={val!r} must be one of {list(allowed)}")
 
     if cfg.eval.routing != "both" and cfg.eval.primary != cfg.eval.routing:

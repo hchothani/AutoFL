@@ -86,16 +86,15 @@ scheduler:
   strategy: round_robin  # round_robin | random | data_weighted | loss_weighted
   temperature: 0.5       # loss_weighted softmax temperature
 
-# Evaluation: how test data is matched to a context adapter (see utils/evaluation.py)
-#   oracle    - phase p's test set uses the contexts phase-p training vehicles were routed to
-#               (needs ground-truth phase labels; task-aware upper bound)
-#   prototype - test set is cut into unlabeled "test vehicles"; each is routed to the nearest
-#               context by prototype, exactly like an arriving vehicle (deployment-faithful)
-#   both      - run both; `primary` feeds async/accuracy, async/bwt, ... (all modes are also
-#               logged under async/<mode>/...)
+# Evaluation: which context adapter a test sample is evaluated with (see utils/evaluation.py, METRICS.md)
+#   oracle - phase p's test set uses the contexts phase-p training vehicles were assigned to
+#            (needs ground-truth phase labels; task-aware upper bound)
+#   routed - the test set is cut into unlabeled "test vehicles"; each is routed exactly like an
+#            arriving vehicle and scored with that one context (deployment-faithful, headline)
+#   both   - run both; `primary` is the headline eval/accuracy (every mode: eval/<mode>/...)
 eval:
   routing: both
-  primary: prototype
+  primary: routed
   vehicle_size: 200      # unlabeled samples per test vehicle (prototype routing)
   oracle_ensemble: l2    # oracle, phase spread over several contexts: l2 (mean of L2-normalised logits) | raw | top (most-trained context only)
   batch_size: 128

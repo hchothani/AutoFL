@@ -5,24 +5,25 @@ Evaluation of the shared base + context adapter bank.
 
 Two ways of deciding WHICH adapter a test sample is evaluated with (`eval.routing`):
 
-  oracle     Task-aware upper bound. The test set of phase p is evaluated with every
-             context that phase-p training vehicles were routed to (`phase_to_context[p]`),
-             ensembling their L2-normalised logits when there is more than one. Uses the
-             ground-truth phase label of the test data, which the RSU never has in the
-             real scenario. Identical to the original `evaluate_global_model`.
+  oracle     Task-aware upper bound. The test set of phase p is evaluated with the context(s)
+             that phase-p training vehicles were assigned to (`phase_to_context[p]`); several
+             are combined per `eval.oracle_ensemble`. Uses the ground-truth phase of the test
+             data, which the RSU never has in the real scenario.
 
-  prototype  Deployment-faithful. Each phase's test set is split into "test vehicles"
-             (chunks of `eval.vehicle_size` unlabeled samples). Each vehicle is routed
-             exactly as the RSU would route a newly arriving vehicle: by comparing its
-             data signature to the context bank (cosine distance) and taking the nearest
-             context. Labels are only used afterwards, to score the routed model.
+  routed     Deployment-faithful (headline). Each phase's test set is split into "test vehicles"
+             (chunks of `eval.vehicle_size` unlabeled samples). Each is routed exactly like an
+             arriving training vehicle - context.signature=pretrained: by its fixed-encoder
+             signature (core/signature.py, rule t2 | cosine); context.signature=trained (legacy):
+             by the cosine distance between the prototype computed with each candidate context's
+             model and that context's bank prototype - and scored with the routed context only.
+             Labels are only used afterwards, to score the routed model.
 
-             The signature is computed per candidate context k with model (base + adapter_k),
-             because the bank prototype P_k was itself produced by models carrying adapter k
-             (LoRA, head and BN statistics change the feature space). The vehicle goes to
-             argmin_k d_cos(proto_k(vehicle), P_k). Ties to "self-consistent" routing.
+  both       Runs both; `eval.primary` chooses which one is the headline (eval/accuracy).
 
-  both       Runs both; `eval.primary` chooses which one feeds the headline metrics.
+Metrics per mode: accuracy, phase_<p>_accuracy (classification). The routed mode also returns
+routing diagnostics: hit_rate / phase_<p>_hit_rate (share of test vehicles sent to a context their
+phase was trained into; only phases already trained), contexts_used, stat_mean (statistic to the
+routed context), margin_mean (gap to the runner-up). See METRICS.md.
 
 BatchNorm (client.bn_recalibration): with "arrival" every test vehicle re-estimates the BN running
 statistics of each model it evaluates on its own unlabeled chunk first (both modes), as a training
@@ -43,7 +44,7 @@ from core.training import recalibrate_bn
 from utils.compression_utils import find_classifier_module
 from utils.prototypes import cosine_distance, finalize_prototype, flatten_features, unpack_batch
 
-ROUTING_MODES = ("oracle", "prototype")
+ROUTING_MODES = ("oracle", "routed")
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -88,29 +89,27 @@ class BankSnapshot:
 
 @dataclass
 class CLTracker:
-    """BWT / FWT / avg-seen-accuracy, with the same definitions the runner used before."""
+    """avg_seen_acc and (provisional) BWT for one evaluation mode.
+
+    avg_seen_acc: mean accuracy over the phases trained so far.
+    bwt (PROVISIONAL, replaced by an accuracy matrix in roadmap step 6): mean over past phases of
+      (accuracy now - best accuracy observed while that phase was current). Unreliable when
+      evaluations are about as far apart as a phase is long."""
     num_phases: int
-    initial_acc: List[float] = field(default_factory=list)
     max_acc: List[float] = field(default_factory=list)
     seen: Set[int] = field(default_factory=set)
 
     def __post_init__(self):
         self.max_acc = [0.0] * self.num_phases
 
-    def set_initial(self, phase_accs: List[float]) -> None:
-        self.initial_acc = list(phase_accs)
-
     def update(self, current_phase: int, phase_accs: List[float]) -> Dict[str, float]:
         self.seen.add(current_phase)
         self.max_acc[current_phase] = max(self.max_acc[current_phase], phase_accs[current_phase])
-        bwt, fwt = 0.0, 0.0
+        bwt = 0.0
         if current_phase > 0:
             bwt = sum(phase_accs[p] - self.max_acc[p] for p in range(current_phase)) / current_phase
-        if current_phase < self.num_phases - 1 and self.initial_acc:
-            future = range(current_phase + 1, self.num_phases)
-            fwt = sum(phase_accs[p] - self.initial_acc[p] for p in future) / len(future)
         avg_seen = sum(phase_accs[p] for p in self.seen) / len(self.seen)
-        return {"bwt": bwt, "fwt": fwt, "avg_seen_acc": avg_seen}
+        return {"bwt": bwt, "avg_seen_acc": avg_seen}
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -166,7 +165,7 @@ class Evaluator:
         if self.oracle_ensemble not in ("l2", "raw", "top"):
             raise ValueError(f"eval.oracle_ensemble must be l2, raw or top, got '{self.oracle_ensemble}'")
 
-        # Per-test-vehicle routing records from the last prototype evaluation (diagnostics only).
+        # Per-test-vehicle records from the last routed evaluation (routing_test_vehicles.csv).
         self.last_routing: List[Dict[str, Any]] = []
 
         state = model.state_dict()
@@ -285,8 +284,8 @@ class Evaluator:
                 outputs = self._compute_outputs(snap)
                 if "oracle" in self.modes:
                     results["oracle"] = self._eval_oracle(snap, outputs)
-                if "prototype" in self.modes:
-                    results["prototype"] = self._eval_prototype(snap, outputs)
+                if "routed" in self.modes:
+                    results["routed"] = self._eval_routed(snap, outputs)
         finally:
             hook.remove()
             self.model.load_state_dict(original)
@@ -326,7 +325,7 @@ class Evaluator:
                 for k in self._oracle_contexts(snap, p):
                     add(k, p)
         self._routes = None
-        if "prototype" in self.modes:
+        if "routed" in self.modes:
             if self.signature_fn is not None:
                 self._routes = self._signature_routes(snap)
                 for p, routed in enumerate(self._routes):
@@ -397,121 +396,25 @@ class Evaluator:
             total[p] = int(labels.size(0))
         return self._summarise(losses, correct, total)
 
-    # ── prototype routing (deployment-faithful) ──────────────────────────────
+    # ── routed evaluation (deployment-faithful) ──────────────────────────────
 
-    def _eval_prototype(self, snap: BankSnapshot, outputs) -> Tuple[float, Dict[str, float]]:
+    def _eval_routed(self, snap: BankSnapshot, outputs) -> Tuple[float, Dict[str, float]]:
+        """Scores every test vehicle with the context it is routed to (one record per vehicle)."""
         if self._routes is not None:
-            return self._eval_signature_routing(snap, outputs)
-        P = self.num_phases
-        candidates = self._prototype_candidates(snap)
-        route_by_signature = len(candidates) > 1
-
-        # Per (context, phase): per-sample correctness + loss; per-vehicle mean feature.
-        correct = {k: [None] * P for k in candidates}
-        loss = {k: [None] * P for k in candidates}
-        vfeat = {k: [None] * P for k in candidates}
-        for k in candidates:
-            for p in range(P):
-                logits, feats = outputs[(k, p)]
-                labels = self.labels[p]
-                correct[k][p] = logits.argmax(1).eq(labels).cpu().numpy()
-                loss[k][p] = F.cross_entropy(logits, labels, reduction="none").double().cpu().numpy()
-                vfeat[k][p] = feats
-
-        losses, n_correct, n_total = [0.0] * P, [0] * P, [0] * P
-        metrics: Dict[str, float] = {}
-        routed_hits, routed_scored = 0, 0
-        usage = {k: 0 for k in candidates}
-        newest = max(candidates) if candidates[0] is not None else None
-        records: List[Dict[str, Any]] = []
-        best_correct = 0   # accuracy if every vehicle got the single best context in the bank
-
-        for p in range(P):
-            vid = self.vehicle_of_sample[p]
-            counts = np.bincount(vid, minlength=self.num_vehicles[p])
-            trained_ctx = snap.phase_to_context.get(p, set())
-            hits = 0
-            for v in range(self.num_vehicles[p]):
-                if counts[v] == 0:
-                    continue
-                if route_by_signature:
-                    dists = [
-                        cosine_distance(
-                            finalize_prototype(vfeat[k][p][v], self.comp_cfg),
-                            snap.prototypes[k],
-                        )
-                        for k in candidates
-                    ]
-                    k_star = candidates[int(np.argmin(dists))]
-                else:
-                    dists = [float("nan")]
-                    k_star = candidates[0]
-                usage[k_star] += 1
-                hits += int(k_star in trained_ctx)
-                mask = vid == v
-                v_correct = {k: int(correct[k][p][mask].sum()) for k in candidates}
-                n_correct[p] += v_correct[k_star]
-                losses[p] += float(loss[k_star][p][mask].sum())
-                n_total[p] += int(counts[v])
-                best_correct += max(v_correct.values())
-
-                # ── diagnostics (no effect on routing) ──
-                order = np.argsort(dists) if route_by_signature else [0]
-                correct_ds = [dists[candidates.index(c)] for c in trained_ctx if c in candidates] if route_by_signature else []
-                records.append({
-                    "phase": p,
-                    "vehicle": v,
-                    "size": int(counts[v]),
-                    "routed": k_star,
-                    "hit": int(k_star in trained_ctx) if trained_ctx else -1,
-                    "routed_newest": int(k_star == newest),
-                    "dist_routed": float(dists[order[0]]),
-                    "margin": float(dists[order[1]] - dists[order[0]]) if len(order) > 1 else float("nan"),
-                    "dist_correct": float(min(correct_ds)) if correct_ds else float("nan"),
-                    "acc_routed": v_correct[k_star] / counts[v],
-                    "acc_best": max(v_correct.values()) / counts[v],
-                    **{f"dist_ctx{k}": float(dists[i]) for i, k in enumerate(candidates) if route_by_signature},
-                })
-
-            # Routing accuracy is only defined for phases the RSU has already trained on.
-            if trained_ctx:
-                n_v = int((counts > 0).sum())
-                metrics[f"phase_{p}_routing_acc"] = hits / max(n_v, 1)
-                routed_hits += hits
-                routed_scored += n_v
-
-        mean_loss, acc_metrics = self._summarise(losses, n_correct, n_total)
-        metrics.update(acc_metrics)
-        if routed_scored:
-            metrics["routing_acc"] = routed_hits / routed_scored
-        metrics["contexts_used"] = float(sum(1 for c in usage.values() if c > 0))
-
-        # Diagnostics: where does the routing gap come from?
-        metrics["best_context_accuracy"] = best_correct / max(sum(n_total), 1)
-        metrics["routed_to_newest_frac"] = float(np.mean([r["routed_newest"] for r in records])) if records else 0.0
-        if route_by_signature:
-            seen = [r for r in records if r["hit"] >= 0]
-            metrics["routing_margin_mean"] = float(np.nanmean([r["margin"] for r in records]))
-            metrics["dist_routed_mean"] = float(np.mean([r["dist_routed"] for r in records]))
-            if seen:
-                metrics["dist_correct_mean"] = float(np.nanmean([r["dist_correct"] for r in seen]))
-        self.last_routing = records
-        return mean_loss, metrics
-
-    def _eval_signature_routing(self, snap: BankSnapshot, outputs) -> Tuple[float, Dict[str, float]]:
-        """Every test vehicle is routed by its fixed-encoder signature and scored with that context."""
+            routes = self._routes
+        else:
+            routes = self._prototype_routes(snap, outputs)
         P = self.num_phases
         losses, n_correct, n_total = [0.0] * P, [0] * P, [0] * P
         metrics: Dict[str, float] = {}
         records: List[Dict[str, Any]] = []
-        usage: Dict[Any, int] = {}
-        newest = max(snap.states) if snap.states else None
-        routed_hits, routed_scored = 0, 0
+        used: Set[Any] = set()
+        hits_all, scored_all = 0, 0
         for p in range(P):
             labels = self.labels[p]
             trained_ctx = snap.phase_to_context.get(p, set())
             hits, scored = 0, 0
-            for v, (k, stat, margin) in enumerate(self._routes[p]):
+            for v, (k, stat, margin) in enumerate(routes[p]):
                 idx = self.vehicle_samples[p][v]
                 if idx.numel() == 0:
                     continue
@@ -521,30 +424,46 @@ class Evaluator:
                 n_correct[p] += c
                 n_total[p] += int(idx.numel())
                 losses[p] += F.cross_entropy(logits, y, reduction="sum").item()
-                usage[k] = usage.get(k, 0) + 1
+                used.add(k)
                 hit = int(k in trained_ctx) if trained_ctx else -1
                 if trained_ctx:
                     hits += hit
                     scored += 1
                 records.append({"phase": p, "vehicle": v, "size": int(idx.numel()), "routed": k, "hit": hit,
-                                "routed_newest": int(k == newest), "dist_routed": stat, "margin": margin,
-                                "dist_correct": float("nan"), "acc_routed": c / idx.numel(),
-                                "acc_best": float("nan")})
+                                "stat": stat, "margin": margin, "accuracy": c / idx.numel()})
+            # hit rate is only defined for phases the RSU has already trained on
             if trained_ctx:
-                metrics[f"phase_{p}_routing_acc"] = hits / max(scored, 1)
-                routed_hits += hits
-                routed_scored += scored
+                metrics[f"phase_{p}_hit_rate"] = hits / max(scored, 1)
+                hits_all += hits
+                scored_all += scored
         mean_loss, acc_metrics = self._summarise(losses, n_correct, n_total)
         metrics.update(acc_metrics)
-        if routed_scored:
-            metrics["routing_acc"] = routed_hits / routed_scored
-        metrics["contexts_used"] = float(len(usage))
-        metrics["routed_to_newest_frac"] = float(np.mean([r["routed_newest"] for r in records])) if records else 0.0
-        finite = [r["margin"] for r in records if np.isfinite(r["margin"])]
-        if finite:
-            metrics["routing_margin_mean"] = float(np.mean(finite))
-        stats = [r["dist_routed"] for r in records if np.isfinite(r["dist_routed"])]
+        if scored_all:
+            metrics["hit_rate"] = hits_all / scored_all
+        metrics["contexts_used"] = float(len(used))
+        stats = [r["stat"] for r in records if np.isfinite(r["stat"])]
         if stats:
-            metrics["dist_routed_mean"] = float(np.mean(stats))
+            metrics["stat_mean"] = float(np.mean(stats))
+        margins = [r["margin"] for r in records if np.isfinite(r["margin"])]
+        if margins:
+            metrics["margin_mean"] = float(np.mean(margins))
         self.last_routing = records
         return mean_loss, metrics
+
+    def _prototype_routes(self, snap: BankSnapshot, outputs) -> List[List[Tuple[Any, float, float]]]:
+        """Legacy routing (context.signature=trained): per phase, per test vehicle, (context, cosine
+        distance, margin), where the vehicle's prototype for candidate k is computed with k's model."""
+        candidates = self._prototype_candidates(snap)
+        routes = []
+        for p in range(self.num_phases):
+            row = []
+            for v in range(self.num_vehicles[p]):
+                if len(candidates) == 1:
+                    row.append((candidates[0], float("nan"), float("nan")))
+                    continue
+                d = np.array([cosine_distance(finalize_prototype(outputs[(k, p)][1][v], self.comp_cfg),
+                                              snap.prototypes[k]) for k in candidates])
+                order = np.argsort(d)
+                row.append((candidates[int(order[0])], float(d[order[0]]), float(d[order[1]] - d[order[0]])))
+            routes.append(row)
+        return routes

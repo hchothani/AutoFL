@@ -10,7 +10,6 @@ import collections
 import collections.abc
 collections.Sequence = collections.abc.Sequence  # Compatibility shim for older Flower versions
 
-import csv
 import json
 import random
 import time
@@ -21,7 +20,6 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import ray
 import torch
-import wandb
 from flwr.common import Code, FitRes, Status, ndarrays_to_parameters, parameters_to_ndarrays
 
 from core.scheduler import VehicleScheduler
@@ -29,6 +27,7 @@ from core.server import RSUServer
 from core.training import compute_prototype, load_arrays, local_train, model_arrays, recalibrate_bn
 from utils.config import to_plain_dict
 from utils.evaluation import CLTracker, Evaluator
+from utils.run_log import RunLog, eval_rows, save_csv
 from utils.seeding import derive_seed, seed_everything
 
 
@@ -129,52 +128,36 @@ def format_assignment_matrix(contexts: List[int], matrix: np.ndarray) -> str:
     return "\n".join([header] + rows)
 
 
-def assignment_table(contexts: List[int], matrix: np.ndarray):
-    return wandb.Table(
-        columns=["context", "phase", "uploads"],
-        data=[[int(c), int(p), int(matrix[i, p])] for i, c in enumerate(contexts) for p in range(matrix.shape[1])],
-    )
+def assignment_rows(contexts: List[int], matrix: np.ndarray) -> List[List[int]]:
+    """Long form of the context x phase upload matrix: [context, phase, uploads]."""
+    return [[int(c), int(p), int(matrix[i, p])] for i, c in enumerate(contexts) for p in range(matrix.shape[1])]
+
+
+ROUTING_COLUMNS = ["phase", "vehicle", "size", "routed", "hit", "stat", "margin", "accuracy"]
+
+
+def routing_rows(records: List[Dict[str, Any]]) -> List[List[Any]]:
+    return [[r[c] for c in ROUTING_COLUMNS] for r in records]
 
 
 def format_routing_summary(records: List[Dict[str, Any]], train_stats: Dict[str, float]) -> str:
-    """Test-vehicle routing (true phase x routed context) and distance diagnostics."""
+    """Test-vehicle routing (true phase x routed context) and statistic diagnostics."""
     if not records:
-        return "  [Routing] (no prototype-routed evaluation)"
+        return "  [Routing] (no routed evaluation)"
     phases = sorted({r["phase"] for r in records})
     contexts = sorted({r["routed"] for r in records if r["routed"] is not None})
     lines = ["  [Routing] phase \\ routed ctx " + " ".join(f"{c:>5}" for c in contexts)]
     for p in phases:
         row = [sum(1 for r in records if r["phase"] == p and r["routed"] == c) for c in contexts]
         lines.append(f"  [Routing] {p:>19} " + " ".join(f"{n:>5}" for n in row))
-    test_routed = np.mean([r["dist_routed"] for r in records])
-    test_correct = [r["dist_correct"] for r in records if r["hit"] >= 0 and not np.isnan(r["dist_correct"])]
-    parts = [f"test vehicles: dist to routed ctx {test_routed:.3f}"]
-    if test_correct:
-        parts.append(f", to a correct ctx {np.mean(test_correct):.3f}")
-    if "merge_dist_mean" in train_stats:
-        parts.append(f"| train uploads merged at {train_stats['merge_dist_mean']:.3f}")
-    if "open_dist_mean" in train_stats:
-        parts.append(f"opened new ctx at {train_stats['open_dist_mean']:.3f}")
+    stats = [r["stat"] for r in records if np.isfinite(r["stat"])]
+    parts = [f"test vehicles: statistic to routed ctx {np.mean(stats):.3f}" if stats else "test vehicles: -"]
+    if "upload_stat_merged_mean" in train_stats:
+        parts.append(f"| train uploads merged at {train_stats['upload_stat_merged_mean']:.3f}")
+    if "upload_stat_opened_mean" in train_stats:
+        parts.append(f"opened new ctx at {train_stats['upload_stat_opened_mean']:.3f}")
     lines.append("  [Routing] " + " ".join(parts))
     return "\n".join(lines)
-
-
-def save_records_csv(path: Path, records: List[Dict[str, Any]]) -> None:
-    if not records:
-        return
-    keys = list(dict.fromkeys(k for r in records for k in r))
-    with open(path, "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=keys)
-        writer.writeheader()
-        writer.writerows(records)
-
-
-def save_assignment_csv(path: Path, contexts: List[int], matrix: np.ndarray) -> None:
-    with open(path, "w", newline="") as f:
-        writer = csv.writer(f)
-        writer.writerow(["context"] + [f"phase_{p}" for p in range(matrix.shape[1])])
-        for c, row in zip(contexts, matrix):
-            writer.writerow([c] + [int(n) for n in row])
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -255,32 +238,15 @@ def run_async_simulation(
           f"| test vehicle size: {evaluator.vehicle_size} | BN recalibration: {evaluator.bn_recalibration} "
           f"| oracle ensemble: {evaluator.oracle_ensemble}")
 
-    def flatten_results(results, phase_for_cl: Optional[int]) -> Tuple[float, float, Dict[str, float]]:
-        """Adds CL metrics per mode and flattens to W&B keys.
+    runlog = RunLog(run_dir, wandb_enabled)
 
-        The primary mode is logged under the legacy keys (async/accuracy, async/phase_i_accuracy, ...)
-        so existing dashboards keep working; every mode is also logged under async/<mode>/...
-        """
-        out: Dict[str, float] = {}
-        for mode, (m_loss, m_metrics) in results.items():
-            m_metrics = dict(m_metrics)
-            phase_accs = [m_metrics[f"phase_{i}_accuracy"] for i in range(num_phases)]
-            if phase_for_cl is None:
-                cl_trackers[mode].set_initial(phase_accs)
-            else:
-                m_metrics.update(cl_trackers[mode].update(phase_for_cl, phase_accs))
-            out[f"async/{mode}/loss"] = m_loss
-            for k, v in m_metrics.items():
-                out[f"async/{mode}/{k}"] = v
-            if mode == evaluator.primary:
-                out["async/loss"] = m_loss
-                for k, v in m_metrics.items():
-                    out[f"async/{k}"] = v
-        return out["async/loss"], out["async/accuracy"], out
+    def context_row() -> Dict[str, float]:
+        return {"context/total": float(server.num_contexts),
+                **{f"context/{k}": v for k, v in server.upload_distance_stats().items()}}
 
-    _, _, initial_log = flatten_results(evaluator.evaluate(server.snapshot()), phase_for_cl=None)
-    if wandb_enabled:
-        wandb.log({**initial_log, "async/updates": 0, "async/elapsed_time": 0.0}, step=0)
+    # Evaluation 0: the initial model, before any training
+    runlog.log({**eval_rows(evaluator.evaluate(server.snapshot()), evaluator.primary, None, None, num_phases),
+                "train/uploads": 0.0, "train/time": 0.0, "train/phase": 0.0, **context_row()}, step=0)
 
     # ── Clock ─────────────────────────────────────────────────────────────────
     total_train_time = cfg.asynchronous.total_train_time
@@ -334,6 +300,7 @@ def run_async_simulation(
 
     # ── Main async event loop ─────────────────────────────────────────────────
     eval_counter, last_eval_time = 0, start_time
+    train_losses: List[float] = []   # vehicle training losses since the last evaluation
     while time.time() < end_time and active_tasks:
         ready_tasks, _ = ray.wait(list(active_tasks.keys()), num_returns=1, timeout=0.1)
 
@@ -344,6 +311,8 @@ def run_async_simulation(
                 staleness = time.time() - fit_res.metrics.get("start_timestamp", time.time())
                 server.handle_update(vehicle, fit_res, returned_phase, staleness)
                 scheduler.release(vehicle, fit_res.num_examples, fit_res.metrics.get("loss", 1.0))
+                if "loss" in fit_res.metrics:
+                    train_losses.append(float(fit_res.metrics["loss"]))
                 print(
                     f"[Phase: {returned_phase}] [t={time.time() - start_time:.1f}s] "
                     f"Vehicle {vehicle} completed (loss: {fit_res.metrics.get('loss', 0):.4f})"
@@ -385,34 +354,36 @@ def run_async_simulation(
             start_time += eval_overhead
             end_time += eval_overhead
 
-            loss, acc, log_dict = flatten_results(results, phase_for_cl=current_global_phase)
+            row = eval_rows(results, evaluator.primary, cl_trackers, current_global_phase, num_phases)
+            row.update({
+                "train/uploads": float(server.update_count),
+                "train/time": time.time() - start_time,
+                "train/phase": float(current_global_phase),
+                "eval/time_s": eval_overhead,
+                **context_row(),
+            })
+            if train_losses:
+                row["train/loss"] = float(np.mean(train_losses))
+            train_losses = []
+            runlog.log(row, step=eval_counter)
+
             contexts, matrix = server.assignment_matrix()
             mode_summary = " | ".join(
-                f"{m}: acc {log_dict[f'async/{m}/accuracy']:.4f}"
-                + (f", routing {log_dict[f'async/{m}/routing_acc']:.2f}" if f"async/{m}/routing_acc" in log_dict else "")
+                f"{m}: acc {row[f'eval/{m}/accuracy']:.4f}"
+                + (f", hit rate {row['routing/hit_rate']:.2f}" if m == "routed" and "routing/hit_rate" in row else "")
                 for m in evaluator.modes
             )
             print(
-                f"\n[t={time.time() - start_time:.1f}s] Evaluation {eval_counter} (eval took {eval_overhead:.1f}s): "
-                f"[{evaluator.primary}] Loss: {loss:.4f}, Accuracy: {acc:.4f}, "
-                f"BWT: {log_dict['async/bwt']:.4f}, FWT: {log_dict['async/fwt']:.4f} "
-                f"| Active Contexts: {server.num_contexts}\n  [Eval] {mode_summary}"
+                f"\n[t={row['train/time']:.1f}s] Evaluation {eval_counter} (eval took {eval_overhead:.1f}s): "
+                f"[{evaluator.primary}] Accuracy: {row['eval/accuracy']:.4f}, "
+                f"BWT (provisional): {row[f'eval/{evaluator.primary}/bwt']:.4f} "
+                + (f"| train loss {row['train/loss']:.4f} " if "train/loss" in row else "")
+                + f"| Contexts: {server.num_contexts}\n  [Eval] {mode_summary}"
             )
-            train_stats = server.upload_distance_stats()
             print(format_assignment_matrix(contexts, matrix))
-            if "prototype" in evaluator.modes:
-                print(format_routing_summary(evaluator.last_routing, train_stats))
+            if "routed" in evaluator.modes:
+                print(format_routing_summary(evaluator.last_routing, server.upload_distance_stats()))
             print(f"  [Scheduler Health] {len(scheduler.seen)} out of {num_vehicles} total vehicles have participated so far.\n")
-
-            if wandb_enabled:
-                log_dict.update({
-                    "async/updates": server.update_count,
-                    "async/elapsed_time": time.time() - start_time,
-                    "async/total_contexts": server.num_contexts,
-                    "async/context_phase_assignments": assignment_table(contexts, matrix),
-                    **{f"async/train/{k}": v for k, v in train_stats.items()},
-                })
-                wandb.log(log_dict, step=eval_counter)
 
             last_eval_time = time.time()
 
@@ -423,32 +394,26 @@ def run_async_simulation(
 
     # ── Final evaluation + records ────────────────────────────────────────────
     final_results = evaluator.evaluate(server.snapshot())
-    final_loss, final_metrics = final_results[evaluator.primary]
+    final_row = eval_rows(final_results, evaluator.primary, cl_trackers, current_global_phase, num_phases)
+    final_row.update({
+        "train/uploads": float(server.update_count),
+        "train/time": time.time() - start_time,
+        **context_row(),
+    })
+    out = runlog.final(final_row)
 
     contexts, matrix = server.assignment_matrix()
     print("\n[Final] Context x phase assignments (training uploads):")
     print(format_assignment_matrix(contexts, matrix))
-    if "prototype" in evaluator.modes:
+    if "routed" in evaluator.modes:
         print(format_routing_summary(evaluator.last_routing, server.upload_distance_stats()))
+    uploads = [[c, p, d, int(n)] for c, p, d, n in server.upload_log()]
+    runlog.table("context/assignments", ["context", "phase", "uploads"], assignment_rows(contexts, matrix))
+    runlog.table("routing/test_vehicles", ROUTING_COLUMNS, routing_rows(evaluator.last_routing))
     if run_dir is not None:
-        save_assignment_csv(Path(run_dir) / "context_phase_assignments.csv", contexts, matrix)
-        save_records_csv(Path(run_dir) / "routing_test_vehicles.csv", evaluator.last_routing)
-        save_records_csv(Path(run_dir) / "upload_log.csv", [
-            {"context": c, "phase": p, "distance": d, "opened_new": int(n)} for c, p, d, n in server.upload_log()
-        ])
-    if wandb_enabled:
-        wandb.log({"async/final_context_phase_assignments": assignment_table(contexts, matrix)})
-
-    out = {
-        "final_loss": final_loss,
-        "final_accuracy": final_metrics.get("accuracy"),
-        "total_updates": server.update_count,
-        "elapsed_time": time.time() - start_time,
-        "total_contexts": server.num_contexts,
-        "eval_primary": evaluator.primary,
-    }
-    for mode, (m_loss, m_metrics) in final_results.items():
-        out[f"final_{mode}_accuracy"] = m_metrics.get("accuracy")
-        if "routing_acc" in m_metrics:
-            out[f"final_{mode}_routing_acc"] = m_metrics["routing_acc"]
+        save_csv(Path(run_dir) / "context_phase_assignments.csv",
+                 ["context"] + [f"phase_{p}" for p in range(matrix.shape[1])],
+                 [[int(c)] + [int(n) for n in r] for c, r in zip(contexts, matrix)])
+        save_csv(Path(run_dir) / "routing_test_vehicles.csv", ROUTING_COLUMNS, routing_rows(evaluator.last_routing))
+        save_csv(Path(run_dir) / "upload_log.csv", ["context", "phase", "stat", "opened_new"], uploads)
     return out
