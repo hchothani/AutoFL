@@ -198,7 +198,7 @@ def test_upload_distance_stats_separate_merges_from_new_contexts():
         ctx, dist, new = bank.assign(proto)
         bank.record(ctx, 0, dist, new)
     stats = bank.upload_distance_stats()
-    assert 0 < stats["merge_dist_mean"] < 0.3 and stats["open_dist_mean"] > 0.3
+    assert 0 < stats["upload_stat_merged_mean"] < 0.3 and stats["upload_stat_opened_mean"] > 0.3
     assert [new for *_, new in bank.upload_log] == [True, False, True]
 
 
