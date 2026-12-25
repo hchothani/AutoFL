@@ -50,6 +50,13 @@ Each item says where it is resolved. Close an item by moving it to "Resolved" wi
     auto value).
 17. **Sync runner** is plain FedAvg with legacy logged-only contexts. *Step 8.*
 
+## Planned housekeeping
+18. **Publish-ready repository** (*step 12*, after the experiments so nothing still in use is
+    removed): delete what we no longer need (`legacy/`, diagnostic scripts and suites, old run
+    outputs and logs, dead configs), remove outdated documentation, and write real documentation
+    (README with setup and quick start, architecture of the method, configuration and preset
+    reference, metrics (METRICS.md), how to reproduce every table and figure).
+
 ## Resolved
 - ResNet did not learn: averaged BN statistics + slow base. Fixed by BN re-estimation on arrival +
   ImageNet initialisation (d474553).
