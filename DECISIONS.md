@@ -412,6 +412,27 @@ Every metric of all 16 runs was recomputed from the raw files by the audit (782 
 - Sync FedAvg forgets under domain shift (BWT -0.66), mostly from averaged BN statistics: the
   sync runner has no BN re-estimation yet (step 8 parity).
 
+**Component check (2026-12-26, W&B group `component_check`, ResNet-18, 900 simulated s, seed 0;
+no_lora and more seeds deferred to step 10):**
+
+| Setting | full | no_context | Gap | Forgetting full / no_context |
+|---|---|---|---|---|
+| CIFAR-10 class-IL | 0.962 | 0.194 | +0.769 | 0.000 / 0.957 |
+| CIFAR-10 domain sev 3 recurring | 0.853 | 0.844 | +0.009 (tie) | -0.004 / 0.018 |
+| CIFAR-10 domain sev 5 recurring | 0.766 | 0.715 | +0.051 | -0.002 / 0.067 |
+| CIFAR-100 class-IL | 0.820 | 0.180 | +0.640 | 0.001 / 0.789 |
+| CIFAR-100 domain sev 5 recurring | 0.490 | 0.438 | +0.052 | -0.002 / 0.083 |
+
+- Per-context adapters win decisively when contexts change the task (class-IL) and by ~5 points
+  when the domain shift is strong (severity 5), on both datasets; the shared model forgets,
+  ours does not. At severity 3 they tie: brightness/contrast shifts are largely absorbed by BN
+  re-estimation on arrival, which no_context also has (AdaBN-like), and domain-IL forgets far
+  less than class-IL in general (van de Ven et al., three scenarios of continual learning).
+- Paper framing: the adapters' value grows with how much a context changes the task or the
+  image statistics beyond what normalisation can undo. Step 10 maps this (severity sweep, BN
+  re-estimation pairs, distinct vs recurring, mixed class + domain shift).
+- Context detection exact in every run (routed = oracle).
+
 ---
 
 ## Literature weaknesses we address (running list for the related-work and experiments sections)

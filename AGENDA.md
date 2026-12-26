@@ -28,6 +28,65 @@ metrics, scenarios) and the metrics cleanup are done. Each step is outlined and 
   (including test-time BN re-estimation), tuned constants. *Closes 9 (baselines), 16.*
 - **Step 12: Publish-ready repository.** See item 18.
 
+### Step 10 plan: everything to sweep (running list; size it after step 8b)
+
+A full factorial is impossible, so: a **core grid** of settings, every component and parameter
+varied **one at a time** around the defaults on that grid, **pairs** where an interaction is
+suspected, **3+ seeds** for everything, and per-seed paired differences against `full` (decision
+rule of the component check: >= 2 points, same sign on every seed).
+
+**Core grid (settings every ablation is run on):** ResNet-18 x {CIFAR-10, CIFAR-100, GTSRB} x
+{class-IL, domain-IL severity 5 recurring} x {iid, niid alpha 0.5}, shuffled class order, 900 s.
+
+**A. Settings (how general is the result)**
+- Datasets: all six (cifar10, cifar100, gtsrb, mnist, eurosat, svhn).
+- Models: resnet18 (pretrained), simple_cnn (scratch), one edge model (mobilenet_v3_small).
+- Data split: iid; niid alpha {0.1, 0.5, 1.0} (after step 7b).
+- Scenario: class-IL; domain-IL; **mixed class + domain shift** (new classes *and* a new
+  condition per context: closest to real driving; needs a small scenario extension).
+- Schedule: distinct contexts; recurring [0,1,2,0,1]; long recurring (10 phases, each context
+  3+ times); num_phases {5, 10}.
+- Domain-IL: severity 1-5 (the tie at 3 vs win at 5 suggests a crossover); each condition alone;
+  5 distinct conditions vs recurring (replay effect).
+- Pool: num_vehicles {5, 20, 50} x max_workers {5, 10}.
+
+**B. Components (does each part earn its place)**
+- no_context (one shared adapter), no_lora (adapter = head + BN), no adapters at all (one model),
+  no_bn_recal, no staleness discount, no sample weighting, no compression, no prototype norm,
+  trained signature, cosine rule, scratch init, warm start of pending contexts off.
+- Pairs: no_context + no_bn_recal and full + no_bn_recal (is BN re-estimation doing the
+  adapters' job under domain shift? AGENDA 22); no_lora x dataset size / class count.
+- Schedulers: round_robin, random, data_weighted, loss_weighted (pool 20+ only).
+- Aggregation: fedasync, asyncfeded, unweighted.
+
+**C. Method hyperparameters (sensitivity; report the curve, not just the best)**
+- base.mixing_alpha {0, 0.05, 0.1, 0.2, 0.4} (0 = frozen base) and adapters.mixing_alpha
+  {0.5, 0.7, 0.9, 1.0}, under version staleness (AGENDA 4, 21).
+- aggregation.staleness.a {0, 0.25, 0.5, 1.0}.
+- LoRA: r {2, 4, 8, 16, 32}, alpha/r ratio, placement (all layers vs late layers only).
+- Context: k {2, 3, 4, 6, 8} (over-/under-splitting trade-off), prototype ema {0.5, 0.9, 0.99},
+  compression target_dim {32, 84, 256, off}.
+- Local training: local_epochs {1, 3, 5}, lr {0.003, 0.01, 0.03}, batch_size {16, 32, 64},
+  bn_recalibration_batches.
+- Evaluation: test-vehicle size {50, 100, 200, 500} (how much unlabeled data routing and BN
+  re-estimation need: a deployment question).
+
+**D. System and asynchrony (AGENDA 20)**
+- speed_spread {0, 0.5, 1.0}, compute_scale {0.5, 1, 2, 4}, bandwidth up/down {10/5, 50/25,
+  100/50} Mbps, latency {0.01, 0.1} s.
+- Budget {450, 900, 1800, 3600} s (does the gap grow with training? long runs of the component
+  check are the first point).
+- Staleness unit versions vs seconds; simulated vs wall clock (one setting, sanity).
+
+**E. Reported for every run:** ACC, BWT, forgetting (routed and oracle), routed-oracle gap,
+purity / NMI / contexts per phase, reuse rate, hit / strict hit, uploads, staleness, MB per
+upload, total MB, wall time; learning curves for the main figures.
+
+**F. Questions step 10 must answer:** 1 (LoRA vs head + BN), 4 + 21 (mixing rates under version
+staleness), 5 (warm start), 20 (system numbers), 22 (adapters under domain shift: severity
+crossover, BN re-estimation, replay), plus: when does context separation pay off (shift type and
+strength), how sensitive is the method to k, and what does it cost (communication, compute).
+
 Still to decide outside a step: 2 (encoder fairness), 8 (headline metric), 15 (SimpleCNN).
 
 ## Open questions
