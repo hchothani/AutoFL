@@ -346,6 +346,74 @@ the cumulative byte counters from step 5.
 
 ---
 
+## Step 7: Scenarios
+
+**Decision: a phase trains one *true context*, given by `scenario.schedule`.** Default
+`[0, 1, ..., P-1]` (identical to before). A recurring stream such as `[0, 1, 2, 0, 1]` revisits
+contexts. True contexts are used only for scoring: the accuracy matrix has one column per true
+context, context purity / NMI / strict hit are scored against them, and a recurring context is
+tested on the same test set each time. The RSU never sees them.
+- Why: phase number and context are different things once contexts recur. Scoring against phases
+  would call a correctly reused adapter a "mixed" context.
+- Matrix metrics on a schedule: ACC over contexts seen so far; BWT and forgetting over contexts
+  trained before, excluding the one being trained now; BWT compares with the last phase that
+  trained the context, forgetting with the best value since its first training. Both reduce to
+  Lopez-Paz & Ranzato / Chaudhry et al. on the default schedule.
+- New metric `context/reuse_rate`: share of a returning context's uploads sent to a context that
+  already held it. The recurring-context claim ("the RSU remembers a condition it has seen")
+  needs a number of its own; purity and NMI would not separate reuse from a fresh, pure context.
+- A recurring phase re-partitions the context's data with a new seed, so vehicles bring other
+  samples of a condition they saw before (as returning traffic would).
+
+**Decision: domain-incremental contexts are CIFAR-10-C-style corruptions** (Hendrycks & Dietterich,
+2019) applied on the fly: clear, night (dark + sensor noise), fog (smooth haze), rain (slanted
+streaks), blur (horizontal motion), severity 1-5 (default 3). Each context gets a disjoint shard of
+the images (so no image appears under two conditions) and all classes.
+- Why: it gives the driving-condition story ("rain", "night") on every dataset and model we have,
+  with known severity and no download. The corruption of each image is fixed by
+  (seed, domain, index), so test images never change between evaluations.
+- Rejected for now: a real driving dataset (BDD100K weather / time of day). More convincing, but
+  224 px images and a heavy pipeline; planned as the real-world benchmark once the method is
+  settled (AGENDA 23). Severity sweep: step 10.
+
+**Decision: seeded class order** (`scenario.class_order: shuffled`, a permutation drawn from the
+seed). Default `natural`, so earlier results stay comparable; paper runs use shuffled across seeds
+(step 9), as continual-learning papers do.
+
+**Decision: pools larger than the worker count** (e.g. 20 vehicles, 5 in flight) are a config, not
+code: the scheduler already chose from the idle pool. Verified: 20 vehicles each uploaded 3 times
+in round-robin order.
+
+**Evidence (W&B group `step7_scenarios`, 150 simulated s, 5 phases, seed 42):**
+
+| Run | Accuracy | Contexts | Purity / NMI | Reuse | BWT |
+|---|---|---|---|---|---|
+| ResNet-18 recurring domain [0,1,2,0,1] | 0.700 | 3 | 1.0 / 1.0 | 1.0 | +0.050 |
+| ResNet-18 domain (5 conditions) | 0.615 | 5 | 1.0 / 1.0 | - | +0.095 |
+| ResNet-18 recurring class [0,1,2,0,1] | 0.867 | 3 | 1.0 / 1.0 | 1.0 | +0.027 |
+| ResNet-18 recurring class, shuffled | 0.884 | 3 | 1.0 / 1.0 | 1.0 | +0.030 |
+| ResNet-18 pool 20 | 0.778 | 5 | 1.0 / 1.0 | - | +0.027 |
+| SimpleCNN recurring domain | 0.393 | 3 | 1.0 / 1.0 | 1.0 | +0.011 |
+| SimpleCNN recurring class | 0.713 | 3 | 1.0 / 1.0 | 1.0 | -0.001 |
+| SimpleCNN pool 20 | 0.690 | 5 | 1.0 / 1.0 | - | -0.019 |
+| ResNet-18 recurring domain, no_context | 0.713 | 1 | 0.49 / 0.0 | - | +0.057 |
+| ResNet-18 recurring domain, sync FedAvg | 0.438 | - | - | - | -0.664 |
+| ResNet-18 recurring domain: CIFAR-100 / GTSRB / MNIST / EuroSAT / SVHN | 0.286 / 0.546 / 0.919 / 0.707 / 0.610 | 3 each | 1.0 / 1.0 | 1.0 | +0.05 to +0.09 |
+| SimpleCNN recurring domain GTSRB | 0.418 | 3 | 1.0 / 1.0 | 1.0 | +0.087 |
+
+Every metric of all 16 runs was recomputed from the raw files by the audit (782 checks, all match).
+
+- Context detection is exact on every scenario, dataset and model, including recurring conditions.
+- **Open (AGENDA 22):** on recurring conditions, no_context matches the full method (0.713 vs
+  0.700). With all classes present in every condition, a pretrained shared model with BN
+  re-estimation does not forget at severity 3. Whether adapters pay off under domain shift is a
+  step 10 question (severity sweep, longer budgets, seeds). It shapes how the paper argues for
+  adapters.
+- Sync FedAvg forgets under domain shift (BWT -0.66), mostly from averaged BN statistics: the
+  sync runner has no BN re-estimation yet (step 8 parity).
+
+---
+
 ## Literature weaknesses we address (running list for the related-work and experiments sections)
 
 1. **Asynchrony measured on shared hardware.** Wall-clock async results on one GPU depend on
@@ -363,8 +431,8 @@ the cumulative byte counters from step 5.
 
 ## Must state in the paper (assumptions and limitations)
 
-- Contexts are simulated as class-incremental phases (until step 7 adds domain-incremental and
-  recurring contexts).
+- Contexts are simulated: class groups (class-incremental) or synthetic CIFAR-10-C-style driving
+  conditions (domain-incremental), not real driving data (AGENDA 23).
 - The fixed public context encoder: its cost (charged in the simulated clock from step 5 on) and
   the privacy of uploading feature means and variances (AGENDA 2).
 - The system-model parameters of step 5.

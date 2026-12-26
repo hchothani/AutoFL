@@ -6,11 +6,9 @@ Each open item says which step resolves it. When a step or item is finished, mov
 "Resolved" with the outcome.
 
 ## Roadmap: steps yet to complete
-Steps 1-6 (housekeeping, fair evaluation, context detection, ablation flags + presets, clock,
-metrics) and the metrics cleanup are done. Each step is outlined and approved before it is built.
+Steps 1-7 (housekeeping, fair evaluation, context detection, ablation flags + presets, clock,
+metrics, scenarios) and the metrics cleanup are done. Each step is outlined and approved before it is built.
 
-- **Step 7: Scenarios.** Domain-incremental and recurring contexts, seeded class order, vehicle
-  pools larger than the worker count. *Closes 6, 14.*
 - **Step 7b: Context consolidation.** Merge contexts that belong together (niid over-splitting);
   absorbs the earlier merge step. *Closes 3.*
 - **Step 8: Sync runner.** Full method in the sync runner and evaluation parity (test-time BN
@@ -20,8 +18,9 @@ metrics) and the metrics cleanup are done. Each step is outlined and approved be
 - **Step 10: Isolation study.** Every component ablated across iid/niid x datasets x models: LoRA vs
   head + BN, base and adapter mixing rates re-tuned under version staleness (the effective
   FedAsync weight rose from ~0.27 to ~0.45 in step 5), warm start, the rest of the presets, and a
-  sweep of the system-model numbers (speed spread, compute_scale, bandwidth). *Closes 1, 4, 5,
-  20, 21.*
+  sweep of the system-model numbers (speed spread, compute_scale, bandwidth), and the
+  domain-incremental severity sweep with the full method against no_context. *Closes 1, 4, 5,
+  20, 21, 22.*
 - **Step 11: SOTA baselines.** Asynchronous and continual FL baselines under the same evaluation
   (including test-time BN re-estimation), tuned constants. *Closes 9 (baselines), 16.*
 - **Step 12: Publish-ready repository.** See item 18.
@@ -46,8 +45,6 @@ Still to decide outside a step: 2 (encoder fairness), 8 (headline metric), 15 (S
    weights + BN re-estimation, where it trades plasticity against forgetting. *Step 10 sweep.*
 5. **Warm start of a pending context** (served the nearest existing adapter until its first
    upload): a design choice that has not been ablated. *Step 10.*
-6. **Class-incremental phases as a stand-in for "contexts"** (rain, construction, ...). The story
-   needs domain-incremental and recurring contexts. *Step 7.*
 
 ### Evaluation and fairness
 7. *(resolved in step 6, see Resolved)*
@@ -63,8 +60,6 @@ Still to decide outside a step: 2 (encoder fairness), 8 (headline metric), 15 (S
 19. *(resolved in step 6, see Resolved)*
 
 ### Experimental setup
-14. **The scheduler is a no-op** with 5 vehicles and 5 workers (every vehicle is always in flight).
-    Scheduler ablations need pools larger than the worker count. *Step 7.*
 15. **SimpleCNN is weak on CIFAR-100** (0.17-0.36): a capacity limit. Decide whether to keep it as
     a "small model" axis or drop it.
 16. **Preset constants that are choices**: `fedasync` base.mixing_alpha 0.6 (believed to be the
@@ -81,6 +76,20 @@ Still to decide outside a step: 2 (encoder fairness), 8 (headline metric), 15 (S
     FedAsync weight is (4+1)^-0.5 = 0.45 instead of ~0.27 with seconds; base alpha 0.1 and adapter
     alpha 0.9 were set under the old weights. *With 4, step 10.*
 
+22. **Do per-context adapters pay off when contexts are driving conditions?** Step 7 smoke (ResNet-18
+    CIFAR-10, recurring clear/night/fog at severity 3, 150 simulated s, one seed): full 0.700,
+    no_context 0.713. Pretrained ResNet + BN re-estimation on arrival barely forgets across
+    corruptions of the same classes (BWT +0.06 for both), so one shared model does as well. Context
+    detection itself is perfect (3 contexts, reuse 1.0). Needs: longer budgets, several seeds, the
+    severity sweep (harder conditions), and class-incremental + domain shift combined. This decides
+    how the paper frames the adapters (accuracy vs. isolation / safety). *Step 10.*
+23. **A real driving dataset** (BDD100K weather and time of day, or similar) as the real-world
+    benchmark, after the method is settled. The corruptions are CIFAR-10-C style stand-ins.
+    *Step 11 or later.*
+24. **MNIST "night" is a weak shift** (dark digits on a black background change little:
+    mean |dx| 0.09 vs 0.28 on CIFAR-10). Still detected as its own context. Consider per-dataset
+    domain lists if MNIST stays in the paper.
+
 ## Planned housekeeping
 18. **Publish-ready repository** (*step 12*, after the experiments so nothing still in use is
     removed): delete what we no longer need (`legacy/`, diagnostic scripts and suites, old run
@@ -89,6 +98,10 @@ Still to decide outside a step: 2 (encoder fairness), 8 (headline metric), 15 (S
     reference, metrics (METRICS.md), how to reproduce every table and figure).
 
 ## Resolved
+- 6, 14 (step 7): scenario.type (class_il | domain_il with CIFAR-10-C-style driving conditions:
+  clear, night, fog, rain, blur), scenario.schedule (recurring contexts), seeded class order,
+  pools larger than max_workers. Context detection perfect on every scenario, dataset and model
+  tested (16 GPU runs, W&B group step7_scenarios); 782 independent metric checks pass.
 - 7, 12, 19 (step 6, f2fb95a): accuracy matrix at phase ends (ACC, BWT, forgetting) replaces the
   running BWT; the auto threshold (fit on test data) is removed, default 0.35; context purity,
   contexts per phase, NMI and routing/strict_hit_rate expose catch-all and split contexts.

@@ -15,6 +15,19 @@ computed, and how to read it. The keys are identical in the async and sync runne
   an arriving vehicle at evaluation time.
 - **Clock seconds:** time on the run's clock (`asynchronous.clock`): simulated seconds by default.
 
+## Phases and true contexts
+
+A run is a stream of `scenario.num_phases` phases of equal duration. Each phase trains one **true
+context**, given by `scenario.schedule` (default `[0, 1, ..., P-1]`: a new context every phase).
+A recurring scenario repeats one, e.g. `[0, 1, 2, 0, 1]`: three true contexts over five phases.
+`scenario.type` says what a true context is: a disjoint group of classes (`class_il`) or all
+classes under one driving condition (`domain_il`: clear, night, fog, rain, blur).
+
+Every key below that says "phase j's test data" or "per phase" means **true context j**: each true
+context has one test set, and a recurring context is evaluated on the same test set every time.
+With the default schedule, true context j is phase j and nothing below changes. The RSU never sees
+true contexts; they are used only for scoring.
+
 ## Where a run is stored
 
 | Where | What |
@@ -24,10 +37,10 @@ computed, and how to read it. The keys are identical in the async and sync runne
 | `.../stdout.log` | Everything the run printed, from the first line. |
 | `.../metrics.csv` | One row per evaluation (`step` 0 = before any training; the last row is the final evaluation), one column per key below. Rewritten after every evaluation, so it is usable while a run is going. |
 | `.../results.yaml` | The final evaluation: every key below prefixed with `final/`. |
-| `.../accuracy_matrix.csv` | The accuracy matrix of every evaluation mode (see "Continual learning"). Columns `mode`, `after_phase`, `phase_0` ... `phase_<P-1>`. |
+| `.../accuracy_matrix.csv` | The accuracy matrix of every evaluation mode (see "Continual learning"). Columns `mode`, `after_phase`, `phase_0` ... `phase_<K-1>`, one per true context. |
 | `.../context_phase_assignments.csv` | Async only. Training uploads per context (rows) and phase (columns). |
 | `.../routing_test_vehicles.csv` | Async only, routed evaluation, final state. One row per test vehicle: `phase`, `vehicle`, `size` (samples), `routed` (context it was sent to), `hit`, `strict_hit` (see "Routing"; -1 = phase not trained yet), `stat` (t² or cosine distance to the routed context), `margin` (gap to the runner-up), `accuracy`. |
-| `.../upload_log.csv` | Async only. One row per training upload, in the order applied: `upload` (count), `sim_time` (clock seconds), `wall_time` (real seconds, evaluation excluded), `vehicle`, `phase`, `context`, `stat` (to the nearest existing context at arrival; empty for the very first), `opened_new`, `staleness_base`, `staleness_adapter`, `job_s` (the job's duration in the system model). |
+| `.../upload_log.csv` | Async only. One row per training upload, in the order applied: `upload` (count), `sim_time` (clock seconds), `wall_time` (real seconds, evaluation excluded), `vehicle`, `phase`, `true_context`, `context`, `stat` (to the nearest existing context at arrival; empty for the very first), `opened_new`, `staleness_base`, `staleness_adapter`, `job_s` (the job's duration in the system model). |
 | `.../system.json` | Async only. The system model of the run: the measured per-sample cost profile, `system.*` settings, each vehicle's slowdown factor, payload bytes. |
 | `wandb/run-<date>-<id>/` | W&B's local copy of the run (gitignored). Kept even when offline (`wb.mode=offline`, sync later with `wandb sync`). |
 | W&B `<wb.entity>/<wb.project>`, group `wb.group` | The same keys as `metrics.csv` (x-axis: `step` = evaluation index; use `train/sim_time` as x-axis for time plots); `final/*` in the run summary; three tables logged once at the end: `context/assignments`, `routing/test_vehicles`, `cl/accuracy_matrix`. |
@@ -98,11 +111,15 @@ recorded but unused.
 |---|---|
 | `cl/phase_end` | Which phase just ended (i). Present only in rows that are phase ends. |
 | `cl/<mode>/acc` | **Average accuracy (ACC)** after phase i: mean of R[i][0..i], the phases learned so far. Example after phase 1: (0.90 + 0.93) / 2 = 0.915. At the end of the run this is the standard continual-learning headline. Equals `avg_seen_acc` at the same moment. |
-| `cl/<mode>/bwt` | **Backward transfer (BWT)** after phase i: mean over earlier phases j < i of (R[i][j] − R[j][j]): how much each earlier phase changed since it was learned. **Negative = forgetting**, 0 = no change, positive = later learning helped earlier phases. Example after phase 2: ((0.88 − 0.95) + (0.91 − 0.93)) / 2 = −0.045. Definition: Lopez-Paz & Ranzato (GEM, 2017). Present from the end of phase 1 on. |
-| `cl/<mode>/forgetting` | **Average forgetting** after phase i: mean over earlier phases j < i of (best accuracy phase j ever had at an earlier phase end − its accuracy now). **Lower is better**; 0 = nothing lost. It can be slightly negative when every earlier phase is now better than at any earlier phase end (the method keeps improving old phases). Differs from BWT in using the *best* earlier value, not the value right after learning, so a phase that improved later and then dropped still counts as forgotten. Example after phase 2: phase 0 best 0.95 → now 0.88 (0.07), phase 1 best 0.93 → now 0.91 (0.02), mean 0.045. Definition: Chaudhry et al. (2018). |
+| `cl/<mode>/bwt` | **Backward transfer (BWT)** after phase i: mean over earlier phases j < i of (R[i][j] − R[j][j]): how much each earlier phase changed since it was learned. (Recurring schedule: over the true contexts trained before, except the one phase i trains, using the row of the last phase that trained it.) **Negative = forgetting**, 0 = no change, positive = later learning helped earlier phases. Example after phase 2: ((0.88 − 0.95) + (0.91 − 0.93)) / 2 = −0.045. Definition: Lopez-Paz & Ranzato (GEM, 2017). Present from the end of phase 1 on. |
+| `cl/<mode>/forgetting` | **Average forgetting** after phase i: mean over earlier phases j < i of (best accuracy phase j ever had at an earlier phase end − its accuracy now). **Lower is better**; 0 = nothing lost. It can be slightly negative when every earlier phase is now better than at any earlier phase end (the method keeps improving old phases). Differs from BWT in using the *best* earlier value, not the value right after learning, so a phase that improved later and then dropped still counts as forgotten. Example after phase 2: phase 0 best 0.95 → now 0.88 (0.07), phase 1 best 0.93 → now 0.91 (0.02), mean 0.045. Definition: Chaudhry et al. (2018). (Recurring schedule: the best value is taken from the first phase that trained the context on; the context phase i trains is left out.) |
 | `cl/acc`, `cl/bwt`, `cl/forgetting` | The primary mode's values (the headline). |
 
 `final/cl/*` are these at the end of the last phase, i.e. of the run: the numbers to report.
+
+**Recurring schedules.** Rows are still phase ends, columns are true contexts. Example `[0, 1, 0]`:
+after phase 2, ACC is the mean over contexts 0 and 1; BWT and forgetting judge only context 1
+(context 0 was just retrained, so "how much was lost" does not apply to it yet).
 
 Why at phase ends only: BWT and forgetting compare "right after learning" with "later". Measured at
 arbitrary evaluation times (the old provisional BWT), "right after learning" was whatever evaluation
@@ -130,8 +147,9 @@ predictions were. Only phases the RSU has already trained on are scored.
 
 ## Context quality: `context/*` (async, every evaluation)
 
-Computed from the context × phase table of training uploads (`context_phase_assignments.csv`).
-Phase labels are used only here, for scoring; the RSU never sees them.
+Computed from the context × true-context table of training uploads (`context_phase_assignments.csv`;
+its columns are true contexts). "Phase" below means true context. Labels are used only here, for
+scoring; the RSU never sees them.
 
 | Key | Meaning and how it is computed |
 |---|---|
@@ -139,6 +157,7 @@ Phase labels are used only here, for scoring; the RSU never sees them.
 | `context/purity` | For each context take the uploads of its most common phase; sum over contexts; divide by all uploads. **1.0 = every context contains a single phase.** Example: one catch-all context holding 10 uploads from each of 3 phases → 10/30 = 0.33. Purity does not punish splitting: 3 phases each split into 2 pure contexts still scores 1.0. |
 | `context/per_phase_mean` | For each phase, the number of contexts its uploads went to; averaged over phases. **1.0 = no splitting.** Example: each phase split over 2 contexts → 2.0. This is the niid over-splitting measure (step 7b). |
 | `context/nmi` | Normalised mutual information between "which context an upload went to" and "which phase it came from" (0 to 1; arithmetic-mean normalisation, as scikit-learn's default). Punishes both mixing and splitting. **1.0 = contexts and phases match one to one.** 0 = the context says nothing about the phase (e.g. a single catch-all context). Splitting each phase in two gives a value in between (3 phases each split in 2: 0.76). |
+| `context/reuse_rate` | Recurring schedules only (absent until a true context returns). Over training uploads of a true context in a later visit: the share that went to a context that already held that true context's uploads from an earlier phase. **1.0 = every returning condition was recognised and sent back to its own adapter;** 0 = the RSU opened new contexts for it (forgot it existed). Example `[0, 1, 0]`: 20 uploads in phase 2, 18 to context 0 (which held phase 0) and 2 to a new context → 0.9. |
 | `context/upload_stat_merged_mean` | Mean statistic of training uploads that joined an existing context (t²: around 1 expected). |
 | `context/upload_stat_opened_mean` | Mean statistic, to the nearest existing context, of training uploads that opened a new one (t²: well above `context.k`, e.g. 40–150, expected for a real new phase; values just above k suggest a spurious split). |
 

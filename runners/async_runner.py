@@ -397,10 +397,10 @@ def run_async_simulation(
                 window["st_adapter"].append(up["staleness_adapter"])
                 all_staleness["base"].append(up["staleness_base"])
                 all_staleness["adapter"].append(up["staleness_adapter"])
-            upload_rows.append([server.update_count, round(now, 3), round(wall_elapsed(), 3), vehicle,
+            upload_rows.append([server.update_count, round(now, 6), round(wall_elapsed(), 3), vehicle,
                                 returned_phase, schedule[returned_phase], up.get("context"), up.get("stat"), int(up.get("opened_new", False)),
                                 up.get("staleness_base"), up.get("staleness_adapter"),
-                                round(rec["job"].total_s, 3)])
+                                round(rec["job"].total_s, 6)])
             print(f"[Phase: {returned_phase}] [t={now:.1f}s] Vehicle {vehicle} completed "
                   f"(loss: {fit_res.metrics.get('loss', 0):.4f}, job {rec['job'].total_s:.1f}s, "
                   f"staleness {up.get('staleness_base', float('nan')):g}/{up.get('staleness_adapter', float('nan')):g})")

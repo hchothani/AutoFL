@@ -203,3 +203,11 @@ def test_context_quality_scores_true_contexts_not_phases():
     counts = {(0, 0): 20, (1, 1): 10}
     q = context_quality(counts)
     assert q["purity"] == 1.0 and q["per_phase_mean"] == 1.0 and q["nmi"] == pytest.approx(1.0)
+
+
+def test_run_name_shows_scenario():
+    from utils.logger import generate_run_name
+    assert "dil" not in generate_run_name(cfg_with()) and "sched" not in generate_run_name(cfg_with())
+    name = generate_run_name(cfg_with("scenario.type=domain_il", "scenario.schedule=[0,1,2,0,1]"))
+    assert "5ph-dil_sev3-sched01201" in name
+    assert "shuf" in generate_run_name(cfg_with("scenario.class_order=shuffled"))

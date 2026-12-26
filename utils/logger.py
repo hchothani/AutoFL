@@ -38,6 +38,14 @@ def generate_run_name(cfg: DictConfig) -> str:
             parts.append(f"{val}v")
         elif key == "scenario.num_phases":
             parts.append(f"{val}ph")
+            # Non-default scenarios always show (step 7): type, recurring schedule, class order
+            scen = cfg.scenario
+            if scen.type == "domain_il":
+                parts.append("dil_sev" + str(scen.severity))
+            if scen.schedule is not None and list(scen.schedule) != list(range(val)):
+                parts.append("sched" + "".join(str(c) for c in scen.schedule))
+            if scen.class_order == "shuffled" and scen.type == "class_il":
+                parts.append("shuf")
         elif key == "seed":
             parts.append(f"s{val}")
         else:
