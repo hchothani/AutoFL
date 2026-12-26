@@ -18,17 +18,16 @@ DIL="--config-path config/experiments/scenarios --config-name resnet18_cifar10_r
 
 jobs_file=$LOG/jobs.txt; : > $jobs_file
 add() { echo "$*" >> $jobs_file; }   # name | args
-for seed in 0 1 2; do for p in full no_context no_lora; do
-  add "c10_cil_${p}_s$seed|$CIL --preset $p seed=$seed"
-  add "c10_dil3_${p}_s$seed|$DIL --preset $p seed=$seed scenario.severity=3"
-  add "c10_dil5_${p}_s$seed|$DIL --preset $p seed=$seed scenario.severity=5"
-done; done
-for seed in 0 1 2; do for p in full no_context no_lora; do
-  add "c100_cil_${p}_s$seed|$CIL --preset $p seed=$seed scenario.workload=cifar100"
-  add "c100_dil5_${p}_s$seed|$DIL --preset $p seed=$seed scenario.severity=5 scenario.workload=cifar100"
-done; done
+# Order: seed, then condition, then preset, so each condition's comparison completes early
+for seed in 0 1 2; do
+  for p in full no_context no_lora; do add "c10_cil_${p}_s$seed|$CIL --preset $p seed=$seed"; done
+  for p in full no_context no_lora; do add "c10_dil5_${p}_s$seed|$DIL --preset $p seed=$seed scenario.severity=5"; done
+  for p in full no_context no_lora; do add "c10_dil3_${p}_s$seed|$DIL --preset $p seed=$seed scenario.severity=3"; done
+  for p in full no_context no_lora; do add "c100_cil_${p}_s$seed|$CIL --preset $p seed=$seed scenario.workload=cifar100"; done
+  for p in full no_context no_lora; do add "c100_dil5_${p}_s$seed|$DIL --preset $p seed=$seed scenario.severity=5 scenario.workload=cifar100"; done
+done
 for p in full no_context; do
-  add "c10_dil5_long_${p}_s0|$DIL --preset $p seed=0 scenario.severity=5 asynchronous.budget=1800 asynchronous.eval_every=360"
+  add "c10_dil5_long_${p}_s0|$DIL --preset $p seed=0 scenario.severity=5 asynchronous.budget=1800"
 done
 
 run_one() {
