@@ -13,6 +13,9 @@ metrics, scenarios) and the metrics cleanup are done. Each step is outlined and 
   absorbs the earlier merge step. *Closes 3.*
 - **Step 8: Sync runner.** Full method in the sync runner and evaluation parity (test-time BN
   re-estimation). *Closes 9 (sync part), 17.*
+- **Step 8b: Speed.** Make runs fast enough for the step 9/10 matrices (hundreds of runs), with
+  identical results: profile first, then the items in 25, each checked against the current code
+  on the same seed. *Closes 25.*
 - **Step 9: Multi-seed matrix runner.** Seeds x setups x presets in one command, with aggregation.
   *Closes 13.*
 - **Step 10: Isolation study.** Every component ablated across iid/niid x datasets x models: LoRA vs
@@ -89,6 +92,31 @@ Still to decide outside a step: 2 (encoder fairness), 8 (headline metric), 15 (S
 24. **MNIST "night" is a weak shift** (dark digits on a black background change little:
     mean |dx| 0.09 vs 0.28 on CIFAR-10). Still detected as its own context. Consider per-dataset
     domain lists if MNIST stays in the paper.
+
+25. **Runs are too slow for the step 9/10 matrices.** Component check (2026-12-26): a ResNet-18
+    CIFAR-10 run of 900 simulated s takes ~12 min (class-IL) and ~20 min (domain-IL) alone on one
+    RTX 4500; two side by side are slower in total (one already saturates the GPU and CPU). To
+    profile first (where does a run spend its time), then, in likely order of gain:
+    - **Simulated clock without Ray.** With the simulated clock the order of events comes from the
+      system model, not from real parallelism, so in-flight jobs can be trained one after another
+      in the main process, each when the clock needs its result. Removes 5 worker processes (each
+      with its own CUDA context and model copy), the ~46 MB parameter transfer each way per job,
+      and Ray startup. Keep Ray for the wall clock. Needs an equivalence test (same events, same
+      metrics).
+    - **Data on the GPU.** The 32 px datasets fit in GPU memory: keep normalised tensors there and
+      do crop/flip augmentation per batch on the GPU, instead of PIL transforms per image in a
+      single-threaded DataLoader (num_workers is 0 everywhere).
+    - **Corruptions batched on the GPU** (domain-IL is ~1.7x slower than class-IL today: every
+      image is corrupted on the CPU with its own conv). Test sets are fixed, so corrupt them once
+      and cache; corrupt training batches on the GPU with per-image seeded noise.
+    - **Cheaper evaluation** (15-35 s per evaluation): routed and oracle both re-estimate BN for
+      every test vehicle; when a vehicle is routed to the oracle's context the oracle result can
+      be reused. Batch test vehicles that share a context.
+    - **Mixed precision (bf16) and channels_last** for training and evaluation; cudnn.benchmark.
+      Check accuracy is unchanged.
+    - **Signatures and prototypes as arrays**, not JSON strings, between vehicle and server.
+    - **Several GPUs / machines**: the matrix runner (step 9) should spread runs over free GPUs
+      one per GPU, not stack them on one.
 
 ## Planned housekeeping
 18. **Publish-ready repository** (*step 12*, after the experiments so nothing still in use is
