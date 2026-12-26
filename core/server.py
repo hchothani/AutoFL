@@ -40,6 +40,7 @@ from core.aggregation import make_strategy_factory
 from core.context_bank import ContextBank
 from core.signature import Signature
 from utils.compression_utils import partition_model_indices
+from utils.config import num_true_contexts
 from utils.evaluation import BankSnapshot
 
 
@@ -76,7 +77,7 @@ class RSUServer:
         self.contexts = ContextBank(
             threshold=None if isinstance(threshold, str) else float(threshold),
             ema=cfg.context.prototype.ema,
-            num_phases=cfg.scenario.num_phases,
+            num_phases=num_true_contexts(cfg),   # bookkeeping columns = true contexts
             rule=cfg.context.rule,
             k=cfg.context.k,
             enabled=cfg.context.enabled,
@@ -102,12 +103,15 @@ class RSUServer:
                 float(self.adapter_version.get(context, 0) - adapter_v.get(context, 0)))
 
     def handle_update(self, vehicle: int, fit_res, phase: int, elapsed: Optional[float] = None,
-                      staleness: Optional[float] = None) -> int:
+                      staleness: Optional[float] = None, truth: Optional[int] = None) -> int:
         """Applies one vehicle upload. Returns the context it was assigned to.
 
+        phase: the phase (position in the stream) the job trained in; sets the sample weighting.
+        truth: its true context (scenario.schedule[phase]), recorded for scoring only; default phase.
         elapsed: time since dispatch on the run's clock (used when staleness is in seconds).
         staleness: explicit staleness for base and adapter (overrides asynchronous.staleness;
         used by tests and the equivalence reference)."""
+        label = phase if truth is None else int(truth)
         proto_str = fit_res.metrics.get("prototype", None)
         with self.lock:
             dist, is_new = None, False
@@ -122,13 +126,13 @@ class RSUServer:
                     self.last_upload = {"context": -1}
                     return -1
                 context, dist, is_new = job
-                self.contexts.record(context, phase, dist, is_new)
+                self.contexts.record(context, label, dist, is_new)
                 self.warm_start.pop(context, None)
             elif proto_str is not None:
                 context, dist, is_new = self.contexts.assign(np.array(json.loads(proto_str), dtype=np.float32))
                 self._log_assignment(vehicle, context, dist, is_new)
                 self.vehicle_context[vehicle] = context
-                self.contexts.record(context, phase, dist, is_new)
+                self.contexts.record(context, label, dist, is_new)
             else:
                 context = self.vehicle_context.get(vehicle, self.adapters.default_context())
 

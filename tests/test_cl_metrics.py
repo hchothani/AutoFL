@@ -34,11 +34,11 @@ def test_cl_rows_namespaces_and_headline():
     mats = {"routed": AccuracyMatrix(2), "oracle": AccuracyMatrix(2)}
     res = {"routed": (0.1, {"phase_0_accuracy": 0.8, "phase_1_accuracy": 0.1}),
            "oracle": (0.1, {"phase_0_accuracy": 0.9, "phase_1_accuracy": 0.2})}
-    row = cl_rows(mats, 0, res, "routed", 2)
+    row = cl_rows(mats, 0, res, "routed")
     assert row["cl/phase_end"] == 0 and row["cl/acc"] == 0.8 and row["cl/oracle/acc"] == 0.9
     assert "cl/bwt" not in row
     res["routed"] = (0.1, {"phase_0_accuracy": 0.6, "phase_1_accuracy": 0.7})
-    row = cl_rows(mats, 1, res, "routed", 2)
+    row = cl_rows(mats, 1, res, "routed")
     assert row["cl/bwt"] == pytest.approx(-0.2) and row["cl/routed/forgetting"] == pytest.approx(0.2)
 
 

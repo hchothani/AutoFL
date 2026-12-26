@@ -4,7 +4,9 @@ import numpy as np
 
 # Import the dynamic router
 from workloads import load_workload
+from utils.config import scenario_schedule
 from utils.seeding import derive_seed
+from workloads.corruptions import CorruptedDataset
 
 def get_labels(dataset):
     """Recursively extracts labels, handling PyTorch Subsets safely."""
@@ -18,30 +20,32 @@ def get_labels(dataset):
     else:
         return np.array([dataset[i][1] for i in range(len(dataset))])
 
-def split_dataset_by_phase(dataset, num_phases: int, num_classes: int):
-    """Splits a dataset into phase-specific subsets based on disjoint class labels."""
+def class_groups(num_groups: int, num_classes: int, order=None):
+    """Classes of each group: consecutive chunks of `order` (default 0..num_classes-1), the last
+    group taking any remainder."""
+    order = list(range(num_classes)) if order is None else [int(c) for c in order]
+    per = max(1, num_classes // num_groups)
+    return [order[g * per:(g + 1) * per] if g < num_groups - 1 else order[g * per:] for g in range(num_groups)]
+
+
+def split_dataset_by_phase(dataset, num_phases: int, num_classes: int, order=None):
+    """Splits a dataset into subsets of disjoint class groups (one per phase / true context)."""
     if num_phases == 1:
         return [dataset], [list(range(num_classes))]
-        
     labels = get_labels(dataset)
-    classes_per_phase = max(1, num_classes // num_phases)
-    
-    phase_datasets = []
-    phase_classes_list = []
-    
-    for p in range(num_phases):
-        start_class = p * classes_per_phase
-        # Ensure the last phase picks up any remaining classes
-        end_class = (p + 1) * classes_per_phase if p < num_phases - 1 else num_classes
-        allowed_classes = list(range(start_class, end_class))
-        
+    phase_datasets, phase_classes_list = [], []
+    for allowed_classes in class_groups(num_phases, num_classes, order):
         mask = np.isin(labels, allowed_classes)
-        phase_indices = np.where(mask)[0]
-        
-        phase_datasets.append(Subset(dataset, phase_indices))
-        phase_classes_list.append(allowed_classes)
-        
+        phase_datasets.append(Subset(dataset, np.where(mask)[0]))
+        phase_classes_list.append(sorted(allowed_classes))
     return phase_datasets, phase_classes_list
+
+
+def split_dataset_into_shards(dataset, num_shards: int, seed: int):
+    """Disjoint, seeded, near-equal shards of the images (domain_il: one shard per true context)."""
+    perm = np.random.default_rng(seed).permutation(len(dataset))
+    return [Subset(dataset, np.sort(idx)) for idx in np.array_split(perm, num_shards)]
+
 
 def partition_niid(dataset, num_clients: int, phase_classes: list, alpha: float, seed: int):
     """Distributes dataset indices to clients using a Dirichlet Distribution (Non-IID)."""
@@ -104,38 +108,62 @@ def get_data_loaders(cfg):
 
     global_train_dataset, global_test_dataset, metadata = load_workload(workload_name, data_dir)
     num_classes = metadata["num_classes"]
+    schedule = scenario_schedule(cfg)
+    n_true = max(schedule) + 1
+    scen = cfg.scenario
 
-    # 1. Split temporally into phases
-    train_phases, phase_classes_list = split_dataset_by_phase(global_train_dataset, num_phases, num_classes)
-    test_phases, _ = split_dataset_by_phase(global_test_dataset, num_phases, num_classes)
-    print(f"[Dataset] successfully split Dataset into Phases: {num_phases}")
+    # 1. The true contexts: disjoint class groups (class_il) or disjoint image shards (domain_il)
+    if scen.type == "class_il":
+        if n_true > num_classes:
+            raise ValueError(f"scenario: {n_true} class-incremental contexts but only {num_classes} classes")
+        order = None
+        if scen.class_order == "shuffled":
+            order = np.random.default_rng(derive_seed(seed, 6000)).permutation(num_classes).tolist()
+            print(f"[Dataset] Class order (seeded): {order}")
+        train_ctx, ctx_classes = split_dataset_by_phase(global_train_dataset, n_true, num_classes, order)
+        test_ctx, _ = split_dataset_by_phase(global_test_dataset, n_true, num_classes, order)
+        domains = None
+    else:
+        train_ctx = split_dataset_into_shards(global_train_dataset, n_true, derive_seed(seed, 7000))
+        test_ctx = split_dataset_into_shards(global_test_dataset, n_true, derive_seed(seed, 7001))
+        ctx_classes = [list(range(num_classes))] * n_true
+        domains = list(scen.domains)[:n_true]
+
+    def with_domain(ds, k):
+        if domains is None:
+            return ds
+        return CorruptedDataset(ds, domains[k], scen.severity, derive_seed(seed, 7100, k))
+
+    print(f"[Dataset] {scen.type}: {n_true} true contexts"
+          + (f" (domains {domains}, severity {scen.severity})" if domains else "")
+          + f"; schedule over {num_phases} phases: {schedule}")
 
     client_train_loaders = [[] for _ in range(num_clients)]
     client_test_loaders = [[] for _ in range(num_clients)]
-    global_test_loaders = []
-    
-    # 2. Process each phase independently
-    for phase_idx in range(num_phases):
-        phase_classes = phase_classes_list[phase_idx]
-        
+    # One global test set per TRUE context (a recurring context is evaluated on the same test data)
+    global_test_loaders = [DataLoader(with_domain(test_ctx[k], k), batch_size=eval_batch_size, shuffle=False)
+                           for k in range(n_true)]
+
+    # 2. Each phase: its true context's data, partitioned over the vehicles. A recurring context
+    #    is re-partitioned with a new seed, so each vehicle brings other samples of it.
+    for phase_idx, k in enumerate(schedule):
+        phase_classes = ctx_classes[k]
+        recurring = k in schedule[:phase_idx]
         if partition_type == "iid":
-            train_seed = test_seed = seed
+            train_seed = test_seed = derive_seed(seed, phase_idx, 2) if recurring else seed
         else:
             train_seed, test_seed = derive_seed(seed, phase_idx, 0), derive_seed(seed, phase_idx, 1)
-        c_train_subsets = partition_dataset(train_phases[phase_idx], num_clients, phase_classes, partition_type, alpha, train_seed)
-        c_test_subsets = partition_dataset(test_phases[phase_idx], num_clients, phase_classes, partition_type, alpha, test_seed)
+        c_train_subsets = partition_dataset(train_ctx[k], num_clients, phase_classes, partition_type, alpha, train_seed)
+        c_test_subsets = partition_dataset(test_ctx[k], num_clients, phase_classes, partition_type, alpha, test_seed)
 
-        global_test_loaders.append(
-            DataLoader(test_phases[phase_idx], batch_size=eval_batch_size, shuffle=False)
-        )
-        
         for cid in range(num_clients):
-            drop_last = len(c_train_subsets[cid]) > batch_size
+            train_sub = with_domain(c_train_subsets[cid], k)
+            drop_last = len(train_sub) > batch_size
             client_train_loaders[cid].append(
-                DataLoader(c_train_subsets[cid], batch_size=batch_size, shuffle=True, drop_last=drop_last)
+                DataLoader(train_sub, batch_size=batch_size, shuffle=True, drop_last=drop_last)
             )
             client_test_loaders[cid].append(
-                DataLoader(c_test_subsets[cid], batch_size=batch_size, shuffle=False)
+                DataLoader(with_domain(c_test_subsets[cid], k), batch_size=batch_size, shuffle=False)
             )
 
     return client_train_loaders, client_test_loaders, global_test_loaders, metadata

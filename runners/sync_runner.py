@@ -16,6 +16,7 @@ from core.sim_clock import build_system_model
 from utils.evaluation import CLTracker
 from utils.cl_metrics import AccuracyMatrix
 from utils.run_log import RunLog, cl_rows, eval_rows, save_csv
+from utils.config import scenario_schedule
 from utils.seeding import derive_seed, seed_everything
 
 def calculate_cosine_distance(vec_a: np.ndarray, vec_b: np.ndarray) -> float:
@@ -92,8 +93,10 @@ def run_sync_simulation(cfg, model_fn, train_loaders, test_loaders, global_test_
 
     # Single model: evaluated as one mode, "global" (eval/global/..., headline eval/accuracy)
     runlog = RunLog(run_dir, wandb_enabled)
-    tracker = {"global": CLTracker(num_phases)}
-    matrices = {"global": AccuracyMatrix(num_phases)}
+    schedule = scenario_schedule(cfg)          # true context of each phase (scoring only)
+    n_true = max(schedule) + 1
+    tracker = {"global": CLTracker(n_true)}
+    matrices = {"global": AccuracyMatrix(schedule)}
     # round after which phase p ends (the last phase ends with the last round)
     phase_end_round = {(p + 1) * rounds_per_phase: p for p in range(num_phases - 1)}
     phase_end_round[num_rounds] = num_phases - 1
@@ -149,9 +152,9 @@ def run_sync_simulation(cfg, model_fn, train_loaders, test_loaders, global_test_
 
         results = {"global": (avg_loss, {"accuracy": avg_accuracy, **metrics_dict})}
         log_dict = eval_rows(results, "global", tracker if server_round > 0 else None,
-                             current_phase if server_round > 0 else None, num_phases)
+                             schedule[current_phase] if server_round > 0 else None, n_true)
         if server_round in phase_end_round:
-            log_dict.update(cl_rows(matrices, phase_end_round[server_round], results, "global", num_phases))
+            log_dict.update(cl_rows(matrices, phase_end_round[server_round], results, "global"))
         strategy = strategy_ref.get("strategy")
         log_dict.update({
             "train/round": float(server_round),
@@ -239,7 +242,7 @@ def run_sync_simulation(cfg, model_fn, train_loaders, test_loaders, global_test_
     
     # 5. Final metrics: the last round's evaluation (Flower evaluates after every round)
     final_row = {k: v for k, v in runlog.rows[-1].items() if k != "step"} if runlog.rows else {}
-    cols = ["mode", "after_phase"] + [f"phase_{p}" for p in range(num_phases)]
+    cols = ["mode", "after_phase"] + [f"phase_{p}" for p in range(n_true)]
     rows = [["global"] + r for r in matrices["global"].table()]
     runlog.table("cl/accuracy_matrix", cols, rows)
     if run_dir is not None:

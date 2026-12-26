@@ -50,18 +50,17 @@ def eval_rows(results: Dict[str, tuple], primary: str, trackers: Optional[Dict[s
     return row
 
 
-def cl_rows(matrices: Dict[str, Any], phase: int, results: Dict[str, tuple], primary: str,
-            num_phases: int) -> Dict[str, float]:
-    """Records the end of `phase` in each mode's accuracy matrix (utils/cl_metrics.py) ->
-    cl/<mode>/{acc, bwt, forgetting}, plus the primary mode's as the headline cl/{acc, bwt, forgetting}.
-    bwt and forgetting appear from the end of the second phase on."""
+def cl_rows(matrices: Dict[str, Any], phase: int, results: Dict[str, tuple], primary: str) -> Dict[str, float]:
+    """Records the end of `phase` in each mode's accuracy matrix (utils/cl_metrics.py; columns =
+    true contexts) -> cl/<mode>/{acc, bwt, forgetting}, plus the primary mode's as the headline
+    cl/{acc, bwt, forgetting}. bwt and forgetting appear once a context trained earlier is evaluated."""
     row: Dict[str, float] = {"cl/phase_end": float(phase)}
     for mode, (_, metrics) in results.items():
-        accs = [metrics[f"phase_{p}_accuracy"] for p in range(num_phases)]
-        for k, v in matrices[mode].record(phase, accs).items():
-            row[f"cl/{mode}/{k}"] = float(v)
+        accs = [metrics[f"phase_{k}_accuracy"] for k in range(matrices[mode].num_contexts)]
+        for key, v in matrices[mode].record(phase, accs).items():
+            row[f"cl/{mode}/{key}"] = float(v)
             if mode == primary:
-                row[f"cl/{k}"] = float(v)
+                row[f"cl/{key}"] = float(v)
     return row
 
 

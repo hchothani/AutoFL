@@ -10,10 +10,16 @@ mode: async              # async | sync
 scenario:
   workload: cifar10      # cifar10 | cifar100 | gtsrb | mnist | eurosat | svhn
   data_dir: ./data
-  num_phases: 5          # class-incremental phases; 1 = static FL
+  num_phases: 5          # phases of the stream; 1 = static FL
   num_vehicles: 5
   split: iid             # iid | niid
   alpha: 0.5             # Dirichlet concentration (niid)
+  # True contexts (scoring only; the RSU never sees them)
+  type: class_il         # class_il: disjoint class groups | domain_il: all classes, one condition per context
+  schedule: null         # true context per phase, e.g. [0, 1, 2, 0, 1]; null = 0, 1, ..., num_phases-1
+  class_order: natural   # class_il: natural | shuffled (seeded permutation)
+  domains: [clear, night, fog, rain, blur]   # domain_il: condition of context 0, 1, ...
+  severity: 3            # domain_il: corruption severity 1-5
 
 model:
   name: simple_cnn       # simple_cnn | resnet18 | resnet34 | wide_resnet | mobilenet_v2 | mobilenet_v3_small | mobilenet_v3_large

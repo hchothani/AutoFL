@@ -25,9 +25,9 @@ from core.scheduler import VehicleScheduler
 from core.server import RSUServer
 from core.sim_clock import build_system_model, eval_schedule
 from core.training import compute_prototype, load_arrays, local_train, model_arrays, recalibrate_bn
-from utils.config import to_plain_dict
+from utils.config import scenario_schedule, to_plain_dict
 from utils.evaluation import CLTracker, Evaluator
-from utils.cl_metrics import AccuracyMatrix, context_quality
+from utils.cl_metrics import AccuracyMatrix, context_quality, reuse_rate
 from utils.run_log import RunLog, cl_rows, eval_rows, save_csv
 from utils.seeding import derive_seed, seed_everything
 
@@ -130,7 +130,7 @@ def format_assignment_matrix(contexts: List[int], matrix: np.ndarray) -> str:
     """Context x phase table of training uploads (rows: contexts, columns: phases)."""
     if not contexts:
         return "  [Assignments] (no context assignments yet)"
-    header = "  [Assignments] ctx \\ phase " + " ".join(f"{p:>6}" for p in range(matrix.shape[1]))
+    header = "  [Assignments] ctx \\ true ctx " + " ".join(f"{p:>6}" for p in range(matrix.shape[1]))
     rows = [f"  [Assignments] {c:>14} " + " ".join(f"{n:>6}" for n in row) for c, row in zip(contexts, matrix)]
     return "\n".join([header] + rows)
 
@@ -140,9 +140,9 @@ def assignment_rows(contexts: List[int], matrix: np.ndarray) -> List[List[int]]:
     return [[int(c), int(p), int(matrix[i, p])] for i, c in enumerate(contexts) for p in range(matrix.shape[1])]
 
 
-def accuracy_matrix_rows(matrices: Dict[str, Any], num_phases: int) -> Tuple[List[str], List[List[Any]]]:
-    """Long table of every mode's accuracy matrix: one row per (mode, end of phase i)."""
-    cols = ["mode", "after_phase"] + [f"phase_{p}" for p in range(num_phases)]
+def accuracy_matrix_rows(matrices: Dict[str, Any], num_contexts: int) -> Tuple[List[str], List[List[Any]]]:
+    """Long table of every mode's accuracy matrix: one row per (mode, end of phase i); columns = true contexts."""
+    cols = ["mode", "after_phase"] + [f"phase_{p}" for p in range(num_contexts)]
     return cols, [[mode] + row for mode, m in matrices.items() for row in m.table()]
 
 
@@ -221,7 +221,7 @@ def build_signatures(cfg, train_loaders, test_loaders, device, comp_dict):
     return signatures, signature_fn, encoder
 
 
-UPLOAD_COLUMNS = ["upload", "sim_time", "wall_time", "vehicle", "phase", "context", "stat", "opened_new",
+UPLOAD_COLUMNS = ["upload", "sim_time", "wall_time", "vehicle", "phase", "true_context", "context", "stat", "opened_new",
                   "staleness_base", "staleness_adapter", "job_s"]
 
 
@@ -237,6 +237,8 @@ def run_async_simulation(
 ):
     num_vehicles = len(train_loaders)
     num_phases = cfg.scenario.num_phases
+    schedule = scenario_schedule(cfg)          # true context of each phase (scoring only)
+    n_true = max(schedule) + 1
     comp_dict = to_plain_dict(cfg.context.prototype.compression)
     acfg = cfg.asynchronous
     simulated = acfg.clock == "simulated"
@@ -283,8 +285,8 @@ def run_async_simulation(
     eval_dict = {**to_plain_dict(cfg.eval), "seed": cfg.seed}
     evaluator = Evaluator(global_model, global_test_loaders, device, eval_dict, comp_dict,
                           bn_recalibration=cfg.client.bn_recalibration, signature_fn=signature_fn)
-    cl_trackers = {mode: CLTracker(num_phases) for mode in evaluator.modes}
-    matrices = {mode: AccuracyMatrix(num_phases) for mode in evaluator.modes}   # rows at phase ends
+    cl_trackers = {mode: CLTracker(n_true) for mode in evaluator.modes}
+    matrices = {mode: AccuracyMatrix(schedule) for mode in evaluator.modes}   # rows at phase ends
     print(f"[Eval] Routing modes: {evaluator.modes} | primary: {evaluator.primary} "
           f"| test vehicle size: {evaluator.vehicle_size} | BN recalibration: {evaluator.bn_recalibration} "
           f"| oracle ensemble: {evaluator.oracle_ensemble}")
@@ -296,7 +298,12 @@ def run_async_simulation(
         counts = {(c, p): int(matrix[i, p]) for i, c in enumerate(contexts) for p in range(matrix.shape[1])}
         return {"context/total": float(server.num_contexts),
                 **{f"context/{k}": v for k, v in server.upload_distance_stats().items()},
-                **{f"context/{k}": v for k, v in context_quality(counts).items()}}
+                **{f"context/{k}": v for k, v in context_quality(counts).items()},
+                **reuse_row()}
+
+    def reuse_row() -> Dict[str, float]:
+        rate = reuse_rate([(r[4], r[5], r[6]) for r in upload_rows if r[6] is not None and r[6] >= 0])
+        return {} if rate is None else {"context/reuse_rate": rate}
 
     def comm_row() -> Dict[str, float]:
         row = {"comm/bytes_down": float(stats["bytes_down"]), "comm/bytes_up": float(stats["bytes_up"])}
@@ -378,7 +385,8 @@ def run_async_simulation(
         vehicle = rec["vehicle"]
         try:
             vehicle, fit_res, returned_phase = ray.get(task)
-            server.handle_update(vehicle, fit_res, returned_phase, elapsed=now - rec["t_dispatch"])
+            server.handle_update(vehicle, fit_res, returned_phase, elapsed=now - rec["t_dispatch"],
+                                 truth=schedule[returned_phase])
             scheduler.release(vehicle, fit_res.num_examples, fit_res.metrics.get("loss", 1.0))
             stats["bytes_up"] += rec["job"].bytes_up
             up = server.last_upload
@@ -390,7 +398,7 @@ def run_async_simulation(
                 all_staleness["base"].append(up["staleness_base"])
                 all_staleness["adapter"].append(up["staleness_adapter"])
             upload_rows.append([server.update_count, round(now, 3), round(wall_elapsed(), 3), vehicle,
-                                returned_phase, up.get("context"), up.get("stat"), int(up.get("opened_new", False)),
+                                returned_phase, schedule[returned_phase], up.get("context"), up.get("stat"), int(up.get("opened_new", False)),
                                 up.get("staleness_base"), up.get("staleness_adapter"),
                                 round(rec["job"].total_s, 3)])
             print(f"[Phase: {returned_phase}] [t={now:.1f}s] Vehicle {vehicle} completed "
@@ -411,9 +419,9 @@ def run_async_simulation(
         eval_s = time.time() - t_eval
         wall["paused"] += eval_s
         # phase = newest phase a vehicle has been dispatched in (as before: phases start with a dispatch)
-        row = eval_rows(results, evaluator.primary, cl_trackers, current["phase"], num_phases)
+        row = eval_rows(results, evaluator.primary, cl_trackers, schedule[current["phase"]], n_true)
         if phase_end is not None:
-            row.update(cl_rows(matrices, phase_end, results, evaluator.primary, num_phases))
+            row.update(cl_rows(matrices, phase_end, results, evaluator.primary))
         row.update({
             "train/uploads": float(server.update_count),
             "train/sim_time": clock_t,
@@ -453,7 +461,7 @@ def run_async_simulation(
         print(f"  [Scheduler Health] {len(scheduler.seen)} out of {num_vehicles} total vehicles have participated so far.\n")
 
     # Evaluation 0: the initial model, before any training
-    runlog.log({**eval_rows(evaluator.evaluate(server.snapshot()), evaluator.primary, None, None, num_phases),
+    runlog.log({**eval_rows(evaluator.evaluate(server.snapshot()), evaluator.primary, None, None, n_true),
                 "train/uploads": 0.0, "train/sim_time": 0.0, "train/wall_time": 0.0, "train/phase": 0.0,
                 "comm/bytes_down": 0.0, "comm/bytes_up": 0.0, **context_row()}, step=0)
 
@@ -475,14 +483,14 @@ def run_async_simulation(
 
     # Evaluation schedule: every eval_every clock seconds, plus the end of each phase but the last
     # (the last phase ends with the run; the final evaluation records it)
-    schedule = eval_schedule(budget, eval_every, num_phases)
+    eval_plan = eval_schedule(budget, eval_every, num_phases)
     ends = [budget * (p + 1) / num_phases for p in range(num_phases - 1)]
     next_end = [0]
 
     def run_due(limit: float) -> None:
         """Simulated clock: every scheduled evaluation with time <= limit, in time order."""
-        while schedule and schedule[0][0] <= limit + 1e-9:
-            t, phase_end = schedule.pop(0)
+        while eval_plan and eval_plan[0][0] <= limit + 1e-9:
+            t, phase_end = eval_plan.pop(0)
             log_eval(t, phase_end)
 
     if simulated:
@@ -530,8 +538,8 @@ def run_async_simulation(
 
     # ── Final evaluation + records ────────────────────────────────────────────
     final_results = evaluator.evaluate(server.snapshot())
-    final_row = eval_rows(final_results, evaluator.primary, cl_trackers, current["phase"], num_phases)
-    final_row.update(cl_rows(matrices, current["phase"], final_results, evaluator.primary, num_phases))
+    final_row = eval_rows(final_results, evaluator.primary, cl_trackers, schedule[current["phase"]], n_true)
+    final_row.update(cl_rows(matrices, current["phase"], final_results, evaluator.primary))
     final_row.update({
         "train/uploads": float(server.update_count),
         "train/sim_time": end_clock,
@@ -554,7 +562,7 @@ def run_async_simulation(
         print(format_routing_summary(evaluator.last_routing, server.upload_distance_stats()))
     runlog.table("context/assignments", ["context", "phase", "uploads"], assignment_rows(contexts, matrix))
     runlog.table("routing/test_vehicles", ROUTING_COLUMNS, routing_rows(evaluator.last_routing))
-    matrix_cols, matrix_rows = accuracy_matrix_rows(matrices, num_phases)
+    matrix_cols, matrix_rows = accuracy_matrix_rows(matrices, n_true)
     runlog.table("cl/accuracy_matrix", matrix_cols, matrix_rows)
     print(format_accuracy_matrix(matrices, evaluator.primary))
     if run_dir is not None:

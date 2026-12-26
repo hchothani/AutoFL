@@ -40,6 +40,17 @@ class ScenarioCfg:
     num_vehicles: int = 5                # size of the vehicle pool
     split: str = "iid"                   # iid | niid
     alpha: float = 0.5                   # Dirichlet concentration for niid
+    # What distinguishes the true contexts (ground truth for scoring only; the RSU never sees it):
+    #   class_il:  each context is a disjoint group of classes
+    #   domain_il: every context has all classes, under a different condition (scenario.domains),
+    #              on a disjoint shard of the images
+    type: str = "class_il"
+    # True context of each phase, e.g. [0, 1, 2, 0, 1] (recurring). null = [0, 1, ..., num_phases-1].
+    # New contexts must appear in order (0 first, then 1, ...).
+    schedule: Optional[List[int]] = None
+    class_order: str = "natural"         # class_il: natural | shuffled (seeded permutation of the classes)
+    domains: List[str] = field(default_factory=lambda: ["clear", "night", "fog", "rain", "blur"])
+    severity: int = 3                    # domain_il: corruption severity 1-5 (CIFAR-10-C style)
 
 
 @dataclass
@@ -336,6 +347,8 @@ LEGACY_KEYS: Dict[str, str] = {
 
 CHOICES: Dict[str, tuple] = {
     "mode": ("async", "sync"),
+    "scenario.type": ("class_il", "domain_il"),
+    "scenario.class_order": ("natural", "shuffled"),
     "asynchronous.clock": ("simulated", "wall"),
     "asynchronous.staleness": ("versions", "seconds"),
     "system.profile": ("cache", "fresh"),
@@ -573,6 +586,29 @@ def validate(cfg: DictConfig) -> None:
     }
     errors += [f"{k}={v} must be in [0, 1]" for k, v in unit_interval.items() if not 0.0 <= v <= 1.0]
 
+    from workloads.corruptions import CORRUPTIONS
+    sched = cfg.scenario.schedule
+    if sched is not None:
+        sched = list(sched)
+        if len(sched) != cfg.scenario.num_phases:
+            errors.append(f"scenario.schedule has {len(sched)} entries but scenario.num_phases={cfg.scenario.num_phases}")
+        seen_max = -1
+        for c in sched:
+            if not isinstance(c, int) or c < 0 or c > seen_max + 1:
+                errors.append(f"scenario.schedule={sched}: contexts must be integers that first appear in order "
+                              f"(0, then 1, ...)")
+                break
+            seen_max = max(seen_max, c)
+    n_true = (max(sched) + 1) if sched else cfg.scenario.num_phases
+    if cfg.scenario.type == "domain_il":
+        bad = [d for d in cfg.scenario.domains if d not in CORRUPTIONS]
+        if bad:
+            errors.append(f"scenario.domains: unknown {bad}; available {sorted(CORRUPTIONS)}")
+        if len(cfg.scenario.domains) < n_true:
+            errors.append(f"scenario.type=domain_il needs one domain per true context: {n_true} contexts, "
+                          f"{len(cfg.scenario.domains)} scenario.domains")
+    if not 1 <= cfg.scenario.severity <= 5:
+        errors.append("scenario.severity must be in 1..5")
     if cfg.system.speed_spread < 0 or cfg.system.latency_s < 0:
         errors.append("system.speed_spread and system.latency_s must be >= 0")
     if cfg.synchronous.min_fit is not None and not 0 < cfg.synchronous.min_fit <= cfg.scenario.num_vehicles:
@@ -631,3 +667,13 @@ def resolve_pretrained(cfg: DictConfig) -> bool:
     if cfg.model.init == "imagenet":
         return True
     return cfg.model.name.lower() in PRETRAINED_MODELS
+
+
+def scenario_schedule(cfg: DictConfig) -> List[int]:
+    """True context of every phase (scenario.schedule, default one new context per phase)."""
+    sched = cfg.scenario.schedule
+    return [int(c) for c in sched] if sched is not None else list(range(cfg.scenario.num_phases))
+
+
+def num_true_contexts(cfg: DictConfig) -> int:
+    return max(scenario_schedule(cfg)) + 1
