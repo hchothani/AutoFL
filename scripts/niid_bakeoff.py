@@ -65,8 +65,12 @@ def projected_features(workload, ctx_k, split, cfg, encoder, maker, device):
     if path.exists():
         return np.load(path)
     train, test, _ = load_workload(workload, cfg.scenario.data_dir)
-    ds = test if split == "test" else train
-    ds.transform = test.transform                      # un-augmented, as signatures are
+    # features of the ORIGINAL dataset (indexed like root_index), un-augmented as signatures are;
+    # EuroSAT's train/test are Subsets of one base dataset
+    from core.signature import root_dataset
+    clean_tf = root_dataset(test).transform
+    ds = root_dataset(test if split == "test" else train)
+    ds.transform = clean_tf
     if ctx_k is not None:
         ds = CorruptedDataset(ds, DOMAINS[ctx_k], SEVERITY, derive_seed(int(cfg.seed), 7100, ctx_k))
     loader = torch.utils.data.DataLoader(ds, batch_size=512, shuffle=False, num_workers=8)
