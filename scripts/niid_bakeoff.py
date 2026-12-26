@@ -154,8 +154,8 @@ def class_stats(Z, y, min_n=5):
 class CCRule:
     """C5: class-conditional context assignment (optionally with consolidation)."""
 
-    def __init__(self, k=4.0, merge=False):
-        self.k, self.merge = k, merge
+    def __init__(self, k=4.0, merge=False, reweight=False):
+        self.k, self.merge, self.reweight = k, merge, reweight
         self.ctx, self.cc, self.seen, self.next, self.arrivals, self.alias = {}, {}, {}, 0, 0, {}
 
     @staticmethod
@@ -170,10 +170,29 @@ class CCRule:
         shared = [c for c in cc if c in self.cc[cid]]
         if not shared:
             return np.inf
+        if self.reweight:
+            return self._t2_reweighted(cc, self.cc[cid], shared)
         w = np.array([cc[c].n for c in shared], dtype=float)
         t = [self._t2([cc[c].n, cc[c].mu * cc[c].n, (cc[c].var + cc[c].mu ** 2) * cc[c].n], self.cc[cid][c])
              for c in shared]
         return float(np.dot(w, t) / w.sum())
+
+    @staticmethod
+    def _t2_reweighted(cc, ctx_cc, shared):
+        """Pooled t^2 between the vehicle's mean (over the shared classes) and the context's
+        class means mixed in the VEHICLE's class proportions: the class mix cancels, a shift of
+        the condition adds up over every class (full power, unlike averaging per-class tests)."""
+        n = np.array([cc[c].n for c in shared], dtype=float)
+        p = n / n.sum()
+        mu_v = sum(pc * cc[c].mu for pc, c in zip(p, shared))
+        mu_k = sum(pc * ctx_cc[c][1] / ctx_cc[c][0] for pc, c in zip(p, shared))
+        # within-class variance, pooled over the shared classes of both sides
+        wv = sum(pc * cc[c].var for pc, c in zip(p, shared))
+        wk = sum(pc * np.maximum(ctx_cc[c][2] / ctx_cc[c][0] - (ctx_cc[c][1] / ctx_cc[c][0]) ** 2, 0)
+                 for pc, c in zip(p, shared))
+        var = (wv + wk) / 2 + 1e-12
+        se = 1.0 / n.sum() + sum(pc ** 2 / ctx_cc[c][0] for pc, c in zip(p, shared))
+        return float(np.mean((mu_v - mu_k) ** 2 / (var * se)))
 
     def _add_cc(self, cid, cc, key):
         if key in self.seen.get(cid, set()):      # the same (vehicle, phase) data: count it once
@@ -210,8 +229,16 @@ class CCRule:
                 shared = [c for c in self.cc[a] if c in self.cc[b]]
                 if not shared:
                     continue
-                w = np.array([min(self.cc[a][c][0], self.cc[b][c][0]) for c in shared])
-                t = np.dot(w, [self._t2(self.cc[a][c], self.cc[b][c]) for c in shared]) / w.sum()
+                if self.reweight:
+                    small, big = (a, b) if self.ctx[a].n <= self.ctx[b].n else (b, a)
+                    as_sig = {c: Signature(n=self.cc[small][c][0], mu=self.cc[small][c][1] / self.cc[small][c][0],
+                                           var=np.maximum(self.cc[small][c][2] / self.cc[small][c][0]
+                                                          - (self.cc[small][c][1] / self.cc[small][c][0]) ** 2, 0),
+                                           proto=None) for c in shared}
+                    t = self._t2_reweighted(as_sig, self.cc[big], shared)
+                else:
+                    w = np.array([min(self.cc[a][c][0], self.cc[b][c][0]) for c in shared])
+                    t = np.dot(w, [self._t2(self.cc[a][c], self.cc[b][c]) for c in shared]) / w.sum()
                 if t <= self.k:
                     keep, drop = (a, b) if self.ctx[a].n >= self.ctx[b].n else (b, a)
                     self.ctx[keep].absorb(self.ctx.pop(drop))
@@ -229,10 +256,24 @@ class CCRule:
             cid = self.alias[cid]
         return cid
 
-    def route(self, sig, atoms=None):         # unlabeled test vehicle: pooled t^2, nearest
+    def route(self, sig, atoms=None):
+        """Unlabeled test vehicle. Plain: pooled t^2, nearest. Reweight: the context whose class
+        means, mixed in the best proportions (simplex fit), explain the vehicle's mean best."""
         if not self.ctx:
             return None
-        return min((t2(sig, c), cid) for cid, c in self.ctx.items())[1]
+        if not self.reweight:
+            return min((t2(sig, c), cid) for cid, c in self.ctx.items())[1]
+        best = None
+        for cid, c in self.ctx.items():
+            classes = [k for k, st in self.cc[cid].items() if st[0] >= 5]
+            if not classes:
+                continue
+            A = np.stack([self.cc[cid][k][1] / self.cc[cid][k][0] for k in classes])
+            fit = simplex_fit(sig.mu, A, 1.0 / (sig.var + 1e-12))
+            score = float(np.mean((sig.mu - fit) ** 2 / (sig.var + 1e-12)))
+            if best is None or score < best[0]:
+                best = (score, cid)
+        return best[1] if best else min((t2(sig, c), cid) for cid, c in self.ctx.items())[1]
 
 
 def pooled(sig, c):
@@ -380,7 +421,9 @@ RULES += [("C2 hull k4", lambda: Rule("hull", 4.0), False)]
 RULES += [(f"C3 coverage d{d:g}", (lambda d=d: Rule("coverage", d)), True) for d in (0.1, 0.2, 0.4, 0.8)]
 RULES += [(f"C4 merge d{d:g}", (lambda d=d: Rule("merge", d)), False) for d in (0.02, 0.05, 0.1, 0.2)]
 RULES += [("C5 classcond k4", lambda: CCRule(4.0, merge=False), "cc"),
-          ("C5 classcond k4 +merge", lambda: CCRule(4.0, merge=True), "cc")]
+          ("C5 classcond k4 +merge", lambda: CCRule(4.0, merge=True), "cc"),
+          ("C5r reweighted k4", lambda: CCRule(4.0, merge=False, reweight=True), "cc"),
+          ("C5r reweighted k4 +merge", lambda: CCRule(4.0, merge=True, reweight=True), "cc")]
 
 
 # ── one setting ─────────────────────────────────────────────────────────────────────────────────
