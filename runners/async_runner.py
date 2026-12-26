@@ -82,6 +82,13 @@ class AsyncWorkerActor:
 
         if sleeps is not None:
             time.sleep(sleeps[0])  # signature + download
+        if loader is None:
+            # No data in this phase: nothing to train or upload (the server records no update)
+            if sleeps is not None:
+                time.sleep(sleeps[1])
+            return vehicle, FitRes(status=Status(code=Code.OK, message="no data"), parameters=params,
+                                   num_examples=0, metrics={"client_id": str(vehicle), "compute_time": 0.0,
+                                                            "training_time": time.time() - start_time}), current_phase
         load_arrays(self.model, parameters_to_ndarrays(params))
         t_compute = time.time()
         if self.bn_recalibration == "arrival":
@@ -201,7 +208,8 @@ def build_signatures(cfg, train_loaders, test_loaders, device, comp_dict):
     batch = cfg.eval.batch_size
     signatures = []
     t0 = time.time()
-    with clean_transform(train_loaders[0][0].dataset, clean_tf):
+    first = next(l for row in train_loaders for l in row if l is not None)
+    with clean_transform(first.dataset, clean_tf):
         for loaders in train_loaders:
             row = []
             for loader in loaders:

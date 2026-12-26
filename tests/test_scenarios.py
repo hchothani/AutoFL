@@ -221,3 +221,16 @@ def test_run_name_shows_scenario():
     name = generate_run_name(cfg_with("scenario.type=domain_il", "scenario.schedule=[0,1,2,0,1]"))
     assert "5ph-dil_sev3-sched01201" in name
     assert "shuf" in generate_run_name(cfg_with("scenario.class_order=shuffled"))
+
+
+def test_vehicles_without_data_in_a_phase_get_no_loader(fake_workload):
+    # niid with a tiny alpha and many vehicles: some vehicles hold none (or one) of a phase's images
+    cfg = cfg_with("scenario.split=niid", "scenario.alpha=0.01", "scenario.num_vehicles=20")
+    train, test, glob, _ = dl.get_data_loaders(cfg)
+    flat = [l for row in train for l in row]
+    assert any(l is None for l in flat), "the setting should produce empty vehicles"
+    assert all(len(l.dataset) >= 2 for l in flat if l is not None)
+    assert all(l is None or len(l.dataset) > 0 for row in test for l in row)
+    # every phase still has data somewhere, and the global test sets are untouched
+    assert all(any(train[v][p] is not None for v in range(20)) for p in range(5))
+    assert len(glob) == 5

@@ -128,6 +128,11 @@ class RSUServer:
                 context, dist, is_new = job
                 self.contexts.record(context, label, dist, is_new)
                 self.warm_start.pop(context, None)
+            elif fit_res.num_examples == 0:  # legacy path, vehicle had no data: no update
+                self.dispatch_version.pop(vehicle, None)
+                self.update_count += 1
+                self.last_upload = {"context": -1}
+                return -1
             elif proto_str is not None:
                 context, dist, is_new = self.contexts.assign(np.array(json.loads(proto_str), dtype=np.float32))
                 self._log_assignment(vehicle, context, dist, is_new)

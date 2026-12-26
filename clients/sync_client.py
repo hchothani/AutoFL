@@ -36,6 +36,8 @@ class SyncSimulatedClient(fl.client.NumPyClient):
         # Dynamically select phase loader
         current_phase = config.get("current_phase", 0)
         active_train_loader = self.train_loaders[current_phase]
+        if active_train_loader is None:      # no data in this phase: return the model unchanged
+            return parameters, 0, {"client_id": self.cid}
         # Per (vehicle, round) RNG stream: reproducible, and not the same shuffle every round
         seed_everything(derive_seed(self.cfg.seed, 2000 + int(self.cid), int(config.get("server_round", 0))),
                         self.cfg.deterministic)
@@ -62,6 +64,8 @@ class SyncSimulatedClient(fl.client.NumPyClient):
     def evaluate(self, parameters: List[np.ndarray], config: Dict) -> Tuple[float, int, Dict]:
         current_phase = config.get("current_phase", 0)
         active_test_loader = self.test_loaders[current_phase]
+        if active_test_loader is None or self.train_loaders[current_phase] is None:
+            return 0.0, 0, {}
         
         self.set_parameters(parameters)
         if self.cfg.client.bn_recalibration == "arrival":

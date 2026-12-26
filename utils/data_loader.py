@@ -157,13 +157,20 @@ def get_data_loaders(cfg):
         c_test_subsets = partition_dataset(test_ctx[k], num_clients, phase_classes, partition_type, alpha, test_seed)
 
         for cid in range(num_clients):
+            # A vehicle can hold no data of a phase (niid with a small alpha and many vehicles):
+            # its loader is None and the runners treat it as a vehicle with nothing to contribute.
+            # Fewer than 2 images counts as none (BatchNorm cannot train on a batch of 1).
             train_sub = with_domain(c_train_subsets[cid], k)
-            drop_last = len(train_sub) > batch_size
-            client_train_loaders[cid].append(
-                DataLoader(train_sub, batch_size=batch_size, shuffle=True, drop_last=drop_last)
-            )
+            if len(train_sub) < 2:
+                client_train_loaders[cid].append(None)
+            else:
+                drop_last = len(train_sub) > batch_size
+                client_train_loaders[cid].append(
+                    DataLoader(train_sub, batch_size=batch_size, shuffle=True, drop_last=drop_last)
+                )
+            test_sub = with_domain(c_test_subsets[cid], k)
             client_test_loaders[cid].append(
-                DataLoader(with_domain(c_test_subsets[cid], k), batch_size=batch_size, shuffle=False)
+                DataLoader(test_sub, batch_size=batch_size, shuffle=False) if len(test_sub) else None
             )
 
     return client_train_loaders, client_test_loaders, global_test_loaders, metadata
