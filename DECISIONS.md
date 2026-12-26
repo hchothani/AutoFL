@@ -244,7 +244,9 @@ to *that context's* adapter since dispatch.
 - Rejected: seconds, which is what the old code used. They are clock-dependent, and seconds on a
   shared GPU are noise. `staleness=seconds` remains available for comparison.
 - Consequence: the effective FedAsync weights change (with 5 vehicles in flight, staleness settles
-  at about 4), so the base mixing rate must be re-checked (AGENDA 4).
+  at about 4, weight (4+1)^-0.5 = 0.45 vs ~0.27 with seconds), so the mixing rates must be re-checked
+  (AGENDA 4, 21; step 10).
+- Confirmed by the user 2026-12-26: keep versions; sweep the system-model numbers in step 10.
 
 **Assumptions to state and sweep in the paper** (`system.*`):
 - `speed_spread` 0.5: log-normal slowdown, median 1. With 5 vehicles that gave factors 0.65–1.94.
