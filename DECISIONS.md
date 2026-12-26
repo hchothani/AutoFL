@@ -291,6 +291,51 @@ to *that context's* adapter since dispatch.
 - **Not budget-matched:** the sync FedAvg run took 72 simulated seconds against the async runs'
   300. Matching sync to the time budget is step 8.
 
+## Step 6: Metrics
+
+**Decision: an accuracy matrix filled in at phase ends**, giving the standard continual-learning
+metrics: ACC (mean of the last row), BWT (Lopez-Paz & Ranzato, 2017) and average forgetting
+(Chaudhry et al., 2018), for the routed and oracle modes. (f2fb95a)
+- Rejected: **the running BWT used before** (best accuracy while the phase was current, minus
+  accuracy now). Its reference point depended on where evaluations happened to fall, so it changed
+  with `eval_every`. The no_lora smoke run reported +0.69 BWT purely because of this.
+- Rejected: **forward transfer (FWT).** It needs an independently trained reference model per
+  phase; most federated continual-learning papers do not report it. Easy to add later if a
+  reviewer asks.
+- Detail: in the asynchronous runner a phase "ends" at the clock time of its boundary. Uploads of
+  jobs dispatched before the boundary but arriving after it count towards the next row. This is
+  inherent to asynchrony, and it is the same for every method.
+
+**Decision: context-quality metrics computed from the context × phase upload table**: purity,
+contexts per phase, NMI; plus `routing/strict_hit_rate` (routed to the phase's dominant context).
+- Why: `routing/hit_rate` reported 1.0 for a catch-all context (`trained_signature`, AGENDA 19).
+  Purity catches mixing, contexts-per-phase catches splitting, and NMI summarises both.
+- Phase labels are used only to score these metrics; they never feed a decision.
+
+**Decision: the `auto` threshold was removed** (it fit a regression on test data). `context.threshold`
+is a fixed number, 0.35 by default: the value `auto` produced in every earlier run, so no result
+changes. The default t² rule never used it (k = 4).
+
+**Results** (ResNet-18, CIFAR-10 iid, one seed; W&B group `step6_metrics`, 2026-12-26):
+
+| Run | ACC | BWT | Forgetting | hit / strict hit | Purity | NMI | Contexts per phase |
+|---|---|---|---|---|---|---|---|
+| full (simulated, 300 s) | 0.929 | +0.013 | −0.004 | 1.00 / 1.00 | 1.00 | 1.00 | 1.0 |
+| trained_signature (300 s) | 0.218 | −0.795 | 0.795 | 1.00 / 0.54 | 0.30 | 0.08 | 3.0 |
+| full (wall, 150 s) | 0.880 | +0.04 | ≈ 0 | 1.00 / 1.00 | 1.00 | 1.00 | 1.0 |
+| sync FedAvg (10 rounds) | 0.197 | −0.971 | 0.971 | – | – | – | – |
+
+- The new metrics expose the catch-all failure that `hit_rate` hid: 1.0 hit rate, but strict hit
+  0.54, purity 0.30, NMI 0.08.
+- FedAvg forgets almost everything in class-incremental phases (it learns each phase to ≥ 0.94,
+  then drops to 0): the expected baseline behaviour, now measured properly.
+- Paper note: the full method shows no forgetting, and even slightly positive BWT. Earlier phases
+  keep improving because each context has its own head and BN, and the base moves slowly. State
+  clearly that this is with *routing*, not task labels.
+
+**Decision: communication reported as bytes per useful upload** (`comm/mb_per_upload`), alongside
+the cumulative byte counters from step 5.
+
 ---
 
 ## Literature weaknesses we address (running list for the related-work and experiments sections)
@@ -303,7 +348,10 @@ to *that context's* adapter since dispatch.
 3. **BatchNorm in asynchronous FL.** Averaging running statistics breaks served models; methods that
    keep BN local need client state. We re-estimate on arrival without state.
 4. **Threshold tuning on test data.** Context or cluster thresholds are often tuned on test data.
-   We use one constant k for every setup, chosen without test data.
+   We use one constant k for every setup, chosen without test data; the legacy test-data formula
+   was removed (step 6).
+5. **Continual-learning metrics taken at arbitrary times.** BWT measured at evaluation intervals
+   depends on the interval; we fill the accuracy matrix at phase ends (step 6).
 
 ## Must state in the paper (assumptions and limitations)
 
