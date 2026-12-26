@@ -25,15 +25,16 @@ KEYS = [("acc", "final/cl/acc"), ("bwt", "final/cl/bwt"), ("forget", "final/cl/f
 
 def scenario(cfg):
     s = cfg["scenario"]
+    sched = s.get("schedule")
+    recurring = " recurring" if sched and len(set(sched)) < len(sched) else ""
     if s.get("type", "class_il") == "domain_il":
-        sched = s.get("schedule")
-        label = f"domain sev{s['severity']}" + (" recurring" if sched and len(set(sched)) < len(sched) else "")
+        label = f"domain sev{s['severity']}{recurring}"
     else:
-        label = "class-IL"
-    return s["workload"], label, cfg["asynchronous"]["budget"]
+        label = "class-IL" + recurring + (" shuffled" if s.get("class_order") == "shuffled" else "")
+    return cfg["model"]["name"], s["workload"], label, s["num_vehicles"], cfg["asynchronous"]["budget"]
 
 
-runs = defaultdict(dict)        # (workload, scenario, budget) -> {(preset, seed): results}
+runs = defaultdict(dict)        # (model, workload, scenario, vehicles, budget) -> {(preset, seed): results}
 for d in sorted(OUT.iterdir()):
     try:
         cfg = yaml.safe_load(open(d / "config.yaml"))
@@ -48,8 +49,8 @@ for d in sorted(OUT.iterdir()):
 lines = [f"# Component check ({GROUP})", ""]
 for key in sorted(runs):
     r = runs[key]
-    wl, scen, budget = key
-    lines.append(f"## {wl}, {scen}, {budget:g} s")
+    model, wl, scen, nv, budget = key
+    lines.append(f"## {model}, {wl}, {scen}, {nv} vehicles, {budget:g} s")
     lines.append("")
     lines.append("| preset | seeds | " + " | ".join(k for k, _ in KEYS) + " |")
     lines.append("|---|---|" + "---|" * len(KEYS))
