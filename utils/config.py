@@ -59,13 +59,6 @@ class OptimizerCfg:
 
 
 @dataclass
-class DelayCfg:
-    enabled: bool = False                # uniform sleep before download and after upload
-    min: float = 0.5                     # each sleep ~ U(min/2, max/2)
-    max: float = 3.0
-
-
-@dataclass
 class ClientCfg:
     local_epochs: int = 3
     batch_size: int = 32
@@ -80,7 +73,6 @@ class ClientCfg:
     bn_recalibration: str = "arrival"
     bn_recalibration_batches: int = 50   # max batches of local data used for re-estimation
     optimizer: OptimizerCfg = field(default_factory=OptimizerCfg)
-    delay: DelayCfg = field(default_factory=DelayCfg)
 
 
 @dataclass
@@ -92,9 +84,28 @@ class ResourcesCfg:
 
 @dataclass
 class AsynchronousCfg:
-    total_train_time: float = 900.0      # seconds of training (eval time excluded)
-    eval_interval: float = 10.0          # seconds between evaluations
-    max_workers: Optional[int] = 5       # concurrent Ray workers (null = from CPU count)
+    # simulated: virtual clock; job durations come from the system model (measured per-sample
+    #            compute cost x vehicle speed + payload bytes / bandwidth), arrivals are applied in
+    #            simulated-time order, so a run is a function of its seed (not of GPU load).
+    # wall:      real time; arrivals in the order Ray jobs finish. Network time and vehicle
+    #            slowdown are slept, so both clocks use the same system model.
+    clock: str = "simulated"
+    budget: float = 900.0                # seconds of training on the clock, split evenly across phases
+    eval_every: float = 10.0             # seconds (same clock) between evaluations
+    staleness: str = "versions"          # versions: updates since dispatch | seconds: time since dispatch
+    max_workers: Optional[int] = 5       # vehicles in flight = Ray workers (null = from CPU count)
+
+
+@dataclass
+class SystemCfg:
+    """Vehicle hardware and network model (both clocks; also the sync runner's simulated time)."""
+    speed_spread: float = 0.5            # per-vehicle slowdown ~ LogNormal(0, spread), median 1 (0 = identical)
+    compute_scale: float = 1.0           # median vehicle compute time / measured time on the profiling GPU
+    bandwidth_down_mbps: float = 100.0   # RSU -> vehicle
+    bandwidth_up_mbps: float = 50.0      # vehicle -> RSU
+    latency_s: float = 0.01              # per transfer (fixed round-trip set-up time; assumption)
+    profile: str = "cache"               # cache: reuse a stored per-sample cost profile | fresh: re-measure
+    profile_batches: int = 10            # timed batches per cost measurement
 
 
 @dataclass
@@ -238,6 +249,7 @@ class AutoFLConfig:
     resources: ResourcesCfg = field(default_factory=ResourcesCfg)
     asynchronous: AsynchronousCfg = field(default_factory=AsynchronousCfg)
     synchronous: SynchronousCfg = field(default_factory=SynchronousCfg)
+    system: SystemCfg = field(default_factory=SystemCfg)
     aggregation: AggregationCfg = field(default_factory=AggregationCfg)
     base: BaseCfg = field(default_factory=BaseCfg)
     adapters: AdaptersCfg = field(default_factory=AdaptersCfg)
@@ -261,9 +273,12 @@ LEGACY_KEYS: Dict[str, str] = {
     "client.num_gpus": "resources.num_gpus",
     "client.max_concurrency": "resources.max_concurrency",
     "client.learning_rate": "client.optimizer.lr",
-    "client.simulate_delay": "client.delay.enabled",
-    "client.min_delay": "client.delay.min",
-    "client.max_delay": "client.delay.max",
+    "client.simulate_delay": "removed: replaced by the vehicle system model (system.*, asynchronous.clock)",
+    "client.min_delay": "removed: replaced by the vehicle system model (system.*, asynchronous.clock)",
+    "client.max_delay": "removed: replaced by the vehicle system model (system.*, asynchronous.clock)",
+    "client.delay.*": "removed: replaced by the vehicle system model (system.*, asynchronous.clock)",
+    "asynchronous.total_train_time": "asynchronous.budget",
+    "asynchronous.eval_interval": "asynchronous.eval_every",
     "client.falloff": _REMOVED,
     "server.num_clients": "scenario.num_vehicles",
     "server.num_rounds": "synchronous.num_rounds",
@@ -291,8 +306,8 @@ LEGACY_KEYS: Dict[str, str] = {
     "lora.target_modules": "removed: it was ignored (every Linear/Conv2d is wrapped)",
     "lora.*": "adapters.lora.*",
     "async.enabled": "mode: async | sync",
-    "async.total_train_time": "asynchronous.total_train_time",
-    "async.waiting_interval": "asynchronous.eval_interval",
+    "async.total_train_time": "asynchronous.budget",
+    "async.waiting_interval": "asynchronous.eval_every",
     "async.max_workers": "asynchronous.max_workers",
     "async.aggregation_strategy": "aggregation.strategy",
     "async.staleness_alpha": "aggregation.staleness.paflm_alpha",
@@ -302,16 +317,16 @@ LEGACY_KEYS: Dict[str, str] = {
     "async.fedasync_mixing_alpha": "base.mixing_alpha / adapters.mixing_alpha (it was overridden by both)",
     "async.client_selection_strategy": "scheduler.strategy",
     "async.loss_temperature": "scheduler.temperature",
-    "async.simulate_delay": "client.delay.enabled",
-    "async.min_delay": "client.delay.min",
-    "async.max_delay": "client.delay.max",
+    "async.simulate_delay": "removed: replaced by the vehicle system model (system.*, asynchronous.clock)",
+    "async.min_delay": "removed: replaced by the vehicle system model (system.*, asynchronous.clock)",
+    "async.max_delay": "removed: replaced by the vehicle system model (system.*, asynchronous.clock)",
     "async.send_gradients": "removed: it was never passed to the strategy",
     "async.server_artificial_delay": "removed: it was never passed to the strategy",
     "async.is_streaming": _REMOVED,
     "async.client_local_delay": _REMOVED,
     "async.*": "asynchronous.* / aggregation.* / scheduler.*",
     "eval.seed": "seed (test-vehicle assignment follows the global seed)",
-    "latency.*": "removed: the latency simulator is not wired into the active runners yet (step 5)",
+    "latency.*": "removed: network time comes from system.* (bandwidth, latency)",
     "logging.save_client_metrics": _REMOVED,
     "logging.save_server_metrics": _REMOVED,
     "logging.append_run_name_to_dir": _REMOVED,
@@ -321,6 +336,9 @@ LEGACY_KEYS: Dict[str, str] = {
 
 CHOICES: Dict[str, tuple] = {
     "mode": ("async", "sync"),
+    "asynchronous.clock": ("simulated", "wall"),
+    "asynchronous.staleness": ("versions", "seconds"),
+    "system.profile": ("cache", "fresh"),
     "scenario.split": ("iid", "niid"),
     "client.optimizer.name": ("sgd",),
     "aggregation.strategy": ("fedasync", "asyncfeded", "unweighted"),
@@ -524,8 +542,12 @@ def validate(cfg: DictConfig) -> None:
         "client.local_epochs": cfg.client.local_epochs,
         "client.batch_size": cfg.client.batch_size,
         "client.optimizer.lr": cfg.client.optimizer.lr,
-        "asynchronous.total_train_time": cfg.asynchronous.total_train_time,
-        "asynchronous.eval_interval": cfg.asynchronous.eval_interval,
+        "asynchronous.budget": cfg.asynchronous.budget,
+        "asynchronous.eval_every": cfg.asynchronous.eval_every,
+        "system.compute_scale": cfg.system.compute_scale,
+        "system.bandwidth_down_mbps": cfg.system.bandwidth_down_mbps,
+        "system.bandwidth_up_mbps": cfg.system.bandwidth_up_mbps,
+        "system.profile_batches": cfg.system.profile_batches,
         "synchronous.num_rounds": cfg.synchronous.num_rounds,
         "eval.vehicle_size": cfg.eval.vehicle_size,
         "eval.batch_size": cfg.eval.batch_size,
@@ -546,8 +568,8 @@ def validate(cfg: DictConfig) -> None:
     }
     errors += [f"{k}={v} must be in [0, 1]" for k, v in unit_interval.items() if not 0.0 <= v <= 1.0]
 
-    if cfg.client.delay.min > cfg.client.delay.max:
-        errors.append("client.delay.min must be <= client.delay.max")
+    if cfg.system.speed_spread < 0 or cfg.system.latency_s < 0:
+        errors.append("system.speed_spread and system.latency_s must be >= 0")
     if cfg.synchronous.min_fit is not None and not 0 < cfg.synchronous.min_fit <= cfg.scenario.num_vehicles:
         errors.append("synchronous.min_fit must be in [1, scenario.num_vehicles] (or null)")
     if cfg.asynchronous.max_workers is not None and cfg.asynchronous.max_workers < 1:

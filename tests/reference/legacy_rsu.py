@@ -119,8 +119,8 @@ def build_legacy(cfg, model_fn, train_loaders, device):
         )
 
     # ── Phase & timing setup ──────────────────────────────────────────────────
-    total_train_time = cfg.asynchronous.total_train_time
-    waiting_interval = cfg.asynchronous.eval_interval
+    total_train_time = cfg.asynchronous.budget
+    waiting_interval = cfg.asynchronous.eval_every
     client_strategy  = cfg.scheduler.strategy
     temperature      = cfg.scheduler.temperature
     base_alpha       = cfg.base.mixing_alpha

@@ -37,8 +37,8 @@ def test_schema_defaults_alone_are_valid():
 
 
 def test_cli_overrides_apply():
-    cfg = load("asynchronous.total_train_time=60", "context.threshold=0.3", "mode=sync", "seed=7")
-    assert cfg.asynchronous.total_train_time == 60 and cfg.mode == "sync" and cfg.seed == 7
+    cfg = load("asynchronous.budget=60", "context.threshold=0.3", "mode=sync", "seed=7")
+    assert cfg.asynchronous.budget == 60 and cfg.mode == "sync" and cfg.seed == 7
     assert cfg.context.threshold == pytest.approx(0.3) and isinstance(cfg.context.threshold, float)
 
 
@@ -59,9 +59,13 @@ def test_parse_cli_finds_experiment_with_or_without_extension():
     ("dataset.workload=cifar100", "scenario.workload"),
     ("lora.r=4", "adapters.lora"),
     ("context.compression.enabled=true", "context.prototype.compression"),
-    ("async.waiting_interval=5", "asynchronous.eval_interval"),
+    ("async.waiting_interval=5", "asynchronous.eval_every"),
+    ("asynchronous.total_train_time=60", "asynchronous.budget"),
+    ("asynchronous.eval_interval=5", "asynchronous.eval_every"),
+    ("client.delay.enabled=true", "system model"),
+    ("client.simulate_delay=true", "system model"),
     ("client.learning_rate=0.1", "client.optimizer.lr"),
-    ("latency.enabled=true", "not wired"),
+    ("latency.enabled=true", "system.*"),
 ])
 def test_legacy_cli_keys_are_rejected_with_pointer(override, replacement):
     with pytest.raises(ConfigError) as e:

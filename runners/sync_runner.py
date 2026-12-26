@@ -11,6 +11,7 @@ import flwr as fl
 import torch
 
 from clients.sync_client import SyncSimulatedClient
+from core.sim_clock import build_system_model
 from utils.evaluation import CLTracker
 from utils.run_log import RunLog, eval_rows
 from utils.seeding import derive_seed, seed_everything
@@ -25,8 +26,13 @@ class ContextAwareFedAvg(fl.server.strategy.FedAvg):
     """FedAvg that logs prototype-based context assignments. The assignments are NOT used for
     aggregation or evaluation yet (the sync counterpart of the full method is roadmap step 8)."""
 
-    def __init__(self, *args, context_threshold: float, prototype_ema: float, log_contexts: bool = True, **kwargs):
+    def __init__(self, *args, context_threshold: float, prototype_ema: float, log_contexts: bool = True,
+                 system=None, job_fn=None, **kwargs):
         super().__init__(*args, **kwargs)
+        # Simulated time (same system model as the async runner): a round lasts as long as its
+        # slowest participating vehicle's job; bytes are summed over participants.
+        self.system, self.job_fn = system, job_fn
+        self.sim_time, self.bytes_down, self.bytes_up = 0.0, 0, 0
         self.log_contexts = log_contexts  # context.enabled=false: plain FedAvg, no context log
         self.last_fit_loss = None         # sample-weighted mean vehicle training loss of the last round
         self.server_context_prototypes = []
@@ -39,6 +45,11 @@ class ContextAwareFedAvg(fl.server.strategy.FedAvg):
         # Fixed order (by vehicle id): results arrive in completion order, and both the context
         # bank and FedAvg's floating-point sum depend on order, which made same-seed runs differ.
         results = sorted(results, key=lambda r: int(r[1].metrics.get("client_id", 0)))
+        if self.job_fn is not None and results:
+            jobs = [self.job_fn(int(r.metrics.get("client_id", 0)), server_round) for _, r in results]
+            self.sim_time += max(j.total_s for j in jobs)
+            self.bytes_down += sum(j.bytes_down for j in jobs)
+            self.bytes_up += sum(j.bytes_up for j in jobs)
         weighted = [(r.metrics["loss"], r.num_examples) for _, r in results if "loss" in r.metrics]
         if weighted:
             self.last_fit_loss = sum(l * n for l, n in weighted) / max(sum(n for _, n in weighted), 1)
@@ -133,13 +144,16 @@ def run_sync_simulation(cfg, model_fn, train_loaders, test_loaders, global_test_
         results = {"global": (avg_loss, {"accuracy": avg_accuracy, **metrics_dict})}
         log_dict = eval_rows(results, "global", tracker if server_round > 0 else None,
                              current_phase if server_round > 0 else None, num_phases)
+        strategy = strategy_ref.get("strategy")
         log_dict.update({
             "train/round": float(server_round),
-            "train/time": elapsed_time,
+            "train/wall_time": elapsed_time,
+            "train/sim_time": float(strategy.sim_time) if strategy is not None else 0.0,
+            "comm/bytes_down": float(strategy.bytes_down) if strategy is not None else 0.0,
+            "comm/bytes_up": float(strategy.bytes_up) if strategy is not None else 0.0,
             "train/phase": float(current_phase),
             "train/uploads": float(server_round * int(num_clients * cfg.synchronous.fraction_fit)),
         })
-        strategy = strategy_ref.get("strategy")
         if server_round > 0 and strategy is not None and strategy.last_fit_loss is not None:
             log_dict["train/loss"] = float(strategy.last_fit_loss)
         runlog.log(log_dict, step=server_round)
@@ -150,6 +164,14 @@ def run_sync_simulation(cfg, model_fn, train_loaders, test_loaders, global_test_
         current_phase = min((server_round - 1) // rounds_per_phase, num_phases - 1)
         print(f"[Server] Round {server_round} starting. Instructing all vehicles to use Phase {current_phase}")
         return {"current_phase": current_phase, "server_round": server_round}
+
+    # Vehicle system model (simulated time and bytes per round; no time is slept)
+    system = build_system_model(cfg, model_fn, train_loaders, device, num_clients)
+
+    def job_fn(vehicle: int, server_round: int):
+        phase = min((server_round - 1) // rounds_per_phase, num_phases - 1)
+        loader = train_loaders[vehicle][phase]
+        return system.job(vehicle, phase, len(loader.dataset) if loader is not None else 0)
 
     # 2. Strategy Initialization
     # Initial global model built on the server from the run seed. Without this, Flower asks a
@@ -172,6 +194,8 @@ def run_sync_simulation(cfg, model_fn, train_loaders, test_loaders, global_test_
         context_threshold=float(cfg.context.threshold) if cfg.context.enabled else float("nan"),
         prototype_ema=cfg.context.prototype.ema,
         log_contexts=cfg.context.enabled,
+        system=system,
+        job_fn=job_fn,
     )
     strategy_ref["strategy"] = strategy
 

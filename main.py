@@ -123,6 +123,9 @@ def main():
           f"adapters: {'base + per-context adapter' if cfg.adapters.enabled else 'OFF (one shared model)'} | "
           f"LoRA: {'on' if cfg.adapters.lora.enabled else 'off'} | BN recalibration: {cfg.client.bn_recalibration} | "
           f"scheduler: {cfg.scheduler.strategy}")
+    if cfg.mode == "async":
+        print(f"[Clock] {cfg.asynchronous.clock} | budget {cfg.asynchronous.budget:g}s | "
+              f"staleness in {cfg.asynchronous.staleness}")
     if cfg.mode == "sync":
         print("[Method] mode=sync runs Flower FedAvg on the whole model: context, adapters, base/adapter mixing "
               "and scheduler settings are not used by the sync runner yet (roadmap step 8).")

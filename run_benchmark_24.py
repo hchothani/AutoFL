@@ -78,7 +78,7 @@ def run_experiment(config_name: str, train_time: int = None):
         "--config-name", config_name,
     ]
     if train_time:
-        cmd.append(f"asynchronous.total_train_time={train_time}")
+        cmd.append(f"asynchronous.budget={train_time}")
 
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
@@ -113,7 +113,7 @@ def main():
     parser.add_argument("--config", type=str, default=None, help="Run a specific config name")
     parser.add_argument("--filter", type=str, default=None, help="Substring filter (e.g. 'cifar10', 'resnet18', '5c')")
     parser.add_argument("--exclude", type=str, default=None, help="Substring filter to exclude (e.g. 'resnet18_cifar100')")
-    parser.add_argument("--time", type=int, default=None, help="Override async.total_train_time in seconds")
+    parser.add_argument("--time", type=int, default=None, help="Override asynchronous.budget in seconds")
     parser.add_argument("--list", action="store_true", help="List all 24 configs and exit")
 
     args = parser.parse_args()

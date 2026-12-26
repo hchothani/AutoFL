@@ -160,7 +160,7 @@ def test_rsu_server_matches_pre_refactor_code(kind, overrides):
         fit_res = fit_res_for(up)
         legacy_rsu.time.now = up["start"] + up["staleness"]
         aggregate(up["vehicle"], fit_res, up["phase"])
-        server.handle_update(up["vehicle"], fit_res, up["phase"], legacy_rsu.time.now - up["start"])
+        server.handle_update(up["vehicle"], fit_res, up["phase"], staleness=legacy_rsu.time.now - up["start"])
 
         assert_same_state(legacy_state(), server)
         v = up["dispatch_probe"]

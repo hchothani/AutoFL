@@ -27,10 +27,6 @@ client:
     lr: 0.01
     momentum: 0.0
     weight_decay: 0.0
-  delay:                 # simulated transfer delay: sleep ~ U(min/2, max/2) before and after training
-    enabled: false
-    min: 0.5
-    max: 3.0
 
 resources:
   num_cpus: 2            # per vehicle / Ray worker
@@ -38,9 +34,23 @@ resources:
   max_concurrency: null  # cap Ray to N vehicles' worth of CPUs/GPUs (null = all hardware)
 
 asynchronous:
-  total_train_time: 900  # seconds of training, split evenly across phases (eval time excluded)
-  eval_interval: 10      # seconds between evaluations
-  max_workers: 5         # concurrent Ray workers (null = derive from CPU count)
+  # simulated: virtual clock driven by the system model below; arrivals applied in simulated-time
+  #            order, so a run depends only on its seed (default, used for the paper)
+  # wall:      real time on this machine; network time and vehicle slowdown are slept
+  clock: simulated
+  budget: 900            # seconds of training on the clock, split evenly across phases
+  eval_every: 10         # seconds (same clock) between evaluations
+  staleness: versions    # versions: model updates since dispatch | seconds: time since dispatch
+  max_workers: 5         # vehicles in flight = Ray workers (null = derive from CPU count)
+
+system:                  # vehicle hardware + network (both clocks, and the sync runner's simulated time)
+  speed_spread: 0.5      # per-vehicle slowdown ~ LogNormal(0, spread), median 1 (0 = identical vehicles)
+  compute_scale: 1.0     # median vehicle compute time / time measured on this GPU
+  bandwidth_down_mbps: 100
+  bandwidth_up_mbps: 50
+  latency_s: 0.01        # per transfer
+  profile: cache         # cache: reuse the stored per-sample cost profile (.cache/cost_profiles.json) | fresh
+  profile_batches: 10    # timed batches per cost measurement
 
 synchronous:
   num_rounds: 10         # split evenly across phases
@@ -51,7 +61,7 @@ aggregation:
   strategy: fedasync     # fedasync | asyncfeded | unweighted
   staleness:
     enabled: true
-    a: 0.5               # fedasync: mixing *= (t_seconds + 1)^-a
+    a: 0.5               # fedasync: mixing *= (staleness + 1)^-a (unit: asynchronous.staleness)
     paflm_alpha: 0.5     # asyncfeded staleness base
   sample_weighting: true # mixing *= n_vehicle / n_phase_total
 

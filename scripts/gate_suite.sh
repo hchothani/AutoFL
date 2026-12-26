@@ -11,7 +11,7 @@ for f in $GLOB; do
   n=$(basename $f .yaml)
   echo "=== $n $(date +%H:%M:%S)"
   python -u main.py --config-path $(dirname $f) --config-name $n \
-    wb.project=autofl-hdev-test wb.group=$GROUP asynchronous.eval_interval=30 "$@" > logs/$GROUP/$n.log 2>&1
+    wb.project=autofl-hdev-test wb.group=$GROUP asynchronous.eval_every=30 "$@" > logs/$GROUP/$n.log 2>&1
   grep -E "^\[Final\]|final_accuracy|Traceback" logs/$GROUP/$n.log | head -3
 done
 echo "GATE_DONE $GROUP"

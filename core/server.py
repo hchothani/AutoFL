@@ -6,7 +6,7 @@ context.signature = pretrained (stateless vehicles, routing on arrival)
            (ContextBank.assign_signature): nearest context, or a new one
         2. send shared base + that context's adapter; a context that has no adapter yet (opened by
            a vehicle still in flight) is served the adapter of the nearest context that has one
-    handle_update(vehicle, fit_res, phase, staleness)
+    handle_update(vehicle, fit_res, phase, elapsed)
         3. split weights into base / adapter
         4. mix into the shared base
         5. mix into (or initialise, for a new context) the adapter of the context chosen on arrival
@@ -17,6 +17,12 @@ context.signature = trained (legacy)
     params_for_dispatch(vehicle): base + the adapter of the vehicle's last known context.
 
 Phase labels are passed in only for bookkeeping (evaluation / analysis), never for decisions.
+
+Staleness (asynchronous.staleness)
+    versions: base staleness = updates of the shared base since the vehicle was dispatched;
+              adapter staleness = updates of the receiving context's adapter since dispatch
+              (FedBuff / FedAsync definition; independent of the clock)
+    seconds:  time since dispatch on the run's clock (`elapsed`), for both
 
 Ablations: context.enabled=false (ContextBank sends everything to context 0); adapters.enabled=false
 (no base/adapter split: the whole model is the shared "base", mixed at base.mixing_alpha).
@@ -43,6 +49,11 @@ class RSUServer:
         self.verbose = verbose
         self.lock = Lock()
         self.update_count = 0
+        self.staleness_unit = cfg.asynchronous.staleness
+        self.base_version = 0                       # updates mixed into the shared base
+        self.adapter_version: Dict[int, int] = {}   # context -> updates mixed into its adapter
+        self.dispatch_version: Dict[int, Tuple[int, Dict[int, int]]] = {}  # vehicle -> versions at dispatch
+        self.last_upload: Dict = {}                 # what the last handle_update did (for logging)
 
         state = model.state_dict()
         init_arrays = [val.cpu().numpy() for val in state.values()]
@@ -81,17 +92,34 @@ class RSUServer:
 
     # ── per upload ─────────────────────────────────────────────────────────────
 
-    def handle_update(self, vehicle: int, fit_res, phase: int, staleness: float) -> int:
-        """Applies one vehicle upload. Returns the context it was assigned to."""
+    def _staleness(self, vehicle: int, context: int, elapsed: Optional[float]) -> Tuple[float, float]:
+        base_v, adapter_v = self.dispatch_version.pop(vehicle, (self.base_version, dict(self.adapter_version)))
+        if self.staleness_unit == "seconds":
+            if elapsed is None:
+                raise ValueError("asynchronous.staleness=seconds needs the time since dispatch (elapsed)")
+            return float(elapsed), float(elapsed)
+        return (float(self.base_version - base_v),
+                float(self.adapter_version.get(context, 0) - adapter_v.get(context, 0)))
+
+    def handle_update(self, vehicle: int, fit_res, phase: int, elapsed: Optional[float] = None,
+                      staleness: Optional[float] = None) -> int:
+        """Applies one vehicle upload. Returns the context it was assigned to.
+
+        elapsed: time since dispatch on the run's clock (used when staleness is in seconds).
+        staleness: explicit staleness for base and adapter (overrides asynchronous.staleness;
+        used by tests and the equivalence reference)."""
         proto_str = fit_res.metrics.get("prototype", None)
         with self.lock:
+            dist, is_new = None, False
             # 1. Context identification
             if self.on_arrival:
                 if vehicle not in self.in_flight:
                     raise RuntimeError(f"Upload from vehicle {vehicle} without an arrival (dispatch) record")
                 job = self.in_flight.pop(vehicle)
                 if job is None:  # vehicle had no data: no update
+                    self.dispatch_version.pop(vehicle, None)
                     self.update_count += 1
+                    self.last_upload = {"context": -1}
                     return -1
                 context, dist, is_new = job
                 self.contexts.record(context, phase, dist, is_new)
@@ -105,10 +133,20 @@ class RSUServer:
                 context = self.vehicle_context.get(vehicle, self.adapters.default_context())
 
             # 2-4. Split, mix into base, mix into adapter
+            if staleness is not None:
+                self.dispatch_version.pop(vehicle, None)
+                st_base = st_adapter = float(staleness)
+            else:
+                st_base, st_adapter = self._staleness(vehicle, context, elapsed)
             inc_base, inc_adapter = self.adapters.split(parameters_to_ndarrays(fit_res.parameters))
             phase_samples = self.phase_total_samples[phase]
-            base_shift = self.adapters.update_base(inc_base, staleness, fit_res.num_examples, phase_samples)
-            adapter_shift = self.adapters.update_adapter(context, inc_adapter, staleness, fit_res.num_examples, phase_samples)
+            base_shift = self.adapters.update_base(inc_base, st_base, fit_res.num_examples, phase_samples)
+            adapter_shift = self.adapters.update_adapter(context, inc_adapter, st_adapter, fit_res.num_examples, phase_samples)
+            self.base_version += 1
+            if self.adapters.has_adapters:
+                self.adapter_version[context] = self.adapter_version.get(context, 0) + 1
+            self.last_upload = {"context": context, "stat": dist, "opened_new": bool(is_new),
+                                "staleness_base": st_base, "staleness_adapter": st_adapter}
 
             if self.verbose:
                 shift = adapter_shift if isinstance(adapter_shift, str) else f"{adapter_shift:.4f}"
@@ -118,9 +156,13 @@ class RSUServer:
 
     # ── per dispatch ───────────────────────────────────────────────────────────
 
+    def _mark_dispatch(self, vehicle: int) -> None:
+        self.dispatch_version[vehicle] = (self.base_version, dict(self.adapter_version))
+
     def params_for_dispatch(self, vehicle: int) -> Parameters:
         """Legacy dispatch: base + the adapter of the vehicle's last known context."""
         with self.lock:
+            self._mark_dispatch(vehicle)
             context = self.vehicle_context.get(vehicle, self.adapters.default_context())
             return self.adapters.compose(context)
 
@@ -132,11 +174,13 @@ class RSUServer:
             # A vehicle without data in this phase: nothing to identify, nothing it can contribute.
             with self.lock:
                 self.in_flight[vehicle] = None
+                self._mark_dispatch(vehicle)
                 return self.adapters.compose(self.adapters.default_context()), None
         with self.lock:
             ranked = self.contexts.ranked(signature)
             context, dist, is_new = self.contexts.assign_signature(signature)
             self.in_flight[vehicle] = (context, dist, is_new)
+            self._mark_dispatch(vehicle)
             served = context
             if context not in self.adapters.adapters:
                 served = self.warm_start.get(context)
@@ -151,6 +195,7 @@ class RSUServer:
         """A dispatched vehicle never uploaded (failure): forget its in-flight job."""
         with self.lock:
             self.in_flight.pop(vehicle, None)
+            self.dispatch_version.pop(vehicle, None)
 
     # ── state views ────────────────────────────────────────────────────────────
 

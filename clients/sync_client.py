@@ -1,5 +1,3 @@
-import time
-import random
 import json
 
 import flwr as fl
@@ -23,10 +21,6 @@ class SyncSimulatedClient(fl.client.NumPyClient):
         self.device = device
         self.cfg = cfg
 
-        # Extracting network simulation params
-        self.simulate_delay = cfg.client.delay.enabled
-        self.min_delay = cfg.client.delay.min
-        self.max_delay = cfg.client.delay.max
         self.optimizer_cfg = to_plain_dict(cfg.client.optimizer)
         self.compression_cfg = to_plain_dict(cfg.context.prototype.compression)
 
@@ -45,11 +39,7 @@ class SyncSimulatedClient(fl.client.NumPyClient):
         # Per (vehicle, round) RNG stream: reproducible, and not the same shuffle every round
         seed_everything(derive_seed(self.cfg.seed, 2000 + int(self.cid), int(config.get("server_round", 0))),
                         self.cfg.deterministic)
-        
-        if self.simulate_delay:
-            download_delay = random.uniform(self.min_delay/2.0, self.max_delay/2.0)
-            time.sleep(download_delay)
-            
+
         self.set_parameters(parameters)
         if self.cfg.client.bn_recalibration == "arrival":
             recalibrate_bn(self.model, active_train_loader, self.device, self.cfg.client.bn_recalibration_batches)
@@ -58,10 +48,6 @@ class SyncSimulatedClient(fl.client.NumPyClient):
                                self.optimizer_cfg, self.device, self.cfg.client.norm_mode)
         prototype = compute_prototype(self.model, active_train_loader, self.device, self.compression_cfg)
         client_prototype = prototype.tolist() if prototype is not None else None
-
-        if self.simulate_delay:
-            upload_delay = random.uniform(self.min_delay/2.0, self.max_delay /2.0)
-            time.sleep(upload_delay)
 
         metrics = {
             "loss": avg_loss,

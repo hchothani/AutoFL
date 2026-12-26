@@ -182,7 +182,7 @@ def main():
 
         if args.mode == "bank":
             proto = compute_prototype(local_model, loader, device, comp)
-            server.handle_update(v, make_fit_res(model_arrays(local_model), len(loader.dataset), proto), P, t_diff)
+            server.handle_update(v, make_fit_res(model_arrays(local_model), len(loader.dataset), proto), P, staleness=t_diff)
         elif args.mode == "fedasync":
             global_arrays = parameters_to_ndarrays(strategy.average(
                 ndarrays_to_parameters(global_arrays), ndarrays_to_parameters(model_arrays(local_model)),

@@ -12,8 +12,8 @@ COMMON=(wb.mode=disabled scenario.num_phases=2 scenario.num_vehicles=3 client.lo
 for mode in $MODES; do
   echo "================ smoke: $mode ================"
   if [ "$mode" = "async" ]; then
-    python -u main.py mode=async "${COMMON[@]}" asynchronous.total_train_time=60 \
-      asynchronous.eval_interval=15 asynchronous.max_workers=2
+    python -u main.py mode=async "${COMMON[@]}" asynchronous.budget=60 \
+      asynchronous.eval_every=15 asynchronous.max_workers=2
   else
     python -u main.py mode=sync "${COMMON[@]}" synchronous.num_rounds=2
   fi

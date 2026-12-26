@@ -8,7 +8,6 @@ _BOOL_LABELS = {
     "adapters.lora.enabled": ("lora", "no_lora"),
     "aggregation.staleness.enabled": ("stale", "no_stale"),
     "aggregation.sample_weighting": ("sw", "no_sw"),
-    "client.delay.enabled": ("delay", "no_delay"),
     "deterministic": ("det", "nondet"),
     "context.enabled": ("ctx", "no_ctx"),
     "adapters.enabled": ("adapt", "no_adapt"),
@@ -43,6 +42,9 @@ def generate_run_name(cfg: DictConfig) -> str:
             parts.append(f"s{val}")
         else:
             parts.append(str(val))
+    # Non-default clock (simulated is the default) always shows
+    if OmegaConf.select(cfg, "mode") == "async" and OmegaConf.select(cfg, "asynchronous.clock") == "wall":
+        parts.append("wall")
     # Presets (method ablations) always show, so runs of one experiment never share a name
     presets = OmegaConf.select(cfg, "runtime.presets") or []
     if presets:
