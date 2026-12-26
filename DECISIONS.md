@@ -333,6 +333,14 @@ changes. The default t² rule never used it (k = 4).
   keep improving because each context has its own head and BN, and the base moves slowly. State
   clearly that this is with *routing*, not task labels.
 
+**Audit (2026-12-26):** every logged metric was recomputed independently from the raw run files
+(accuracy matrix vs phase-end rows, ACC/BWT/forgetting, purity, contexts per phase, NMI, hit and
+strict hit per test vehicle, pooled accuracy from per-vehicle results, staleness from the upload
+timeline, bytes) on the simulated, wall, trained_signature and sync runs: 149 checks, all match.
+Two redundancies were removed: the evaluation at t = budget duplicated the final one (the final
+evaluation is now the last row of metrics.csv), and `final/*/avg_seen_acc` duplicated
+`final/cl/*/acc`. Intentional aliases are listed in METRICS.md.
+
 **Decision: communication reported as bytes per useful upload** (`comm/mb_per_upload`), alongside
 the cumulative byte counters from step 5.
 
