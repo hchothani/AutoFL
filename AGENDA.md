@@ -1,19 +1,16 @@
 # AutoFL: running agenda
 
 The steps still to complete, and the open questions and known weaknesses to address along the way.
-Kept up to date as we work. Each open item says which step resolves it. When a step or item is
+Kept up to date as we work. Decisions already taken, with their evidence, are in DECISIONS.md. Each open item says which step resolves it. When a step or item is
 finished, move it to "Done" / "Resolved" with the outcome.
 
 ## Roadmap: steps yet to complete
-Steps 1-4 (housekeeping, fair evaluation, context detection, ablation flags + presets) and the
-metrics cleanup are done. Each step is outlined and approved before it is built.
+Steps 1-5 (housekeeping, fair evaluation, context detection, ablation flags + presets, clock) and
+the metrics cleanup are done. Each step is outlined and approved before it is built.
 
-- **Step 5: Simulated clock and update budget.** Make runs independent of wall-clock time and GPU
-  sharing: simulated time per vehicle, a fixed budget of uploads instead of seconds, staleness
-  measured in model versions, signature cost charged. *Closes 10, 11.*
 - **Step 6: Metrics.** Accuracy matrix at phase ends (replaces provisional BWT), forgetting,
-  communication cost, context-quality metrics (purity, strict routing hit), threshold calibration
-  without test data. *Closes 7, 11, 12, 19.*
+  communication-cost reporting (bytes are logged since step 5), context-quality metrics (purity,
+  strict routing hit), threshold calibration without test data. *Closes 7, 12, 19.*
 - **Step 7: Scenarios.** Domain-incremental and recurring contexts, seeded class order, vehicle
   pools larger than the worker count. *Closes 6, 14.*
 - **Step 7b: Context consolidation.** Merge contexts that belong together (niid over-splitting);
@@ -23,7 +20,8 @@ metrics cleanup are done. Each step is outlined and approved before it is built.
 - **Step 9: Multi-seed matrix runner.** Seeds x setups x presets in one command, with aggregation.
   *Closes 13.*
 - **Step 10: Isolation study.** Every component ablated across iid/niid x datasets x models: LoRA vs
-  head + BN, base mixing rate, warm start, and the rest of the presets. *Closes 1, 4, 5.*
+  head + BN, base mixing rate, warm start, the rest of the presets, and the system-model
+  sensitivity (speed spread, bandwidth). *Closes 1, 4, 5, 20.*
 - **Step 11: SOTA baselines.** Asynchronous and continual FL baselines under the same evaluation
   (including test-time BN re-estimation), tuned constants. *Closes 9 (baselines), 16.*
 - **Step 12: Publish-ready repository.** See item 18.
@@ -59,13 +57,17 @@ Still to decide outside a step: 2 (encoder fairness), 8 (headline metric), 15 (S
 9. **Test-time BN re-estimation** on each 200-sample test chunk is applied to our method; baselines
    must get exactly the same treatment. The sync runner's central evaluation does not do it yet.
    *Step 8 (sync), step 11 (baselines).*
-10. **Wall-clock asynchrony**: staleness depends on real time and GPU sharing (two concurrent runs
-    change results). *Step 5 (simulated clock / update budget).*
-11. **Signatures are precomputed** per (vehicle, phase) and not charged to the clock: a documented
-    simulation shortcut. Their cost should be counted. *Step 5/6.*
+10. *(resolved in step 5, see Resolved)*
+11. *(resolved in step 5, see Resolved)*
 12. **The auto threshold formula uses test data** (legacy cosine path only). Remove it or calibrate
     without test data. *Step 6.*
 13. **Single seed so far.** *Step 9 (multi-seed matrix runner).*
+19. **`routing/hit_rate` is misleading when contexts mix phases.** A hit means "routed to a context
+    the phase was trained into", so a catch-all context that received uploads from every phase
+    makes every route a hit. Seen in `trained_signature` (metrics_check2): hit rate 1.0, all 50
+    test vehicles routed to context 0, routed accuracy 0.16 vs oracle 0.48. Add context purity
+    (share of a context's uploads from its dominant phase) and a strict hit (routed to the context
+    holding most of that phase's uploads). *Step 6.*
 
 ### Experimental setup
 14. **The scheduler is a no-op** with 5 vehicles and 5 workers (every vehicle is always in flight).
@@ -76,6 +78,13 @@ Still to decide outside a step: 2 (encoder fairness), 8 (headline metric), 15 (S
     FedAsync paper's setting, unverified; tune in step 11); `cosine_rule` threshold 0.35 (the old
     auto value).
 17. **Sync runner** is plain FedAvg with legacy logged-only contexts. *Step 8.*
+20. **System-model parameters are assumptions** (step 5): vehicle speed spread 0.5, compute_scale 1
+    (vehicles as fast as the profiling GPU), bandwidth 100/50 Mbit/s, latency 0.01 s. With them a
+    ResNet-18 job is ~11 s of communication (46 MB each way) and 2-6 s of compute. Justify from a
+    cited vehicular-link / in-vehicle-hardware source or sweep them. *Step 10.*
+21. **The base mixing rate must be re-checked with version staleness**: staleness now settles at
+    about (vehicles in flight - 1), so the FedAsync weights differ from the seconds-based ones the
+    earlier results used. *With 4, step 10.*
 
 ## Planned housekeeping
 18. **Publish-ready repository** (*step 12*, after the experiments so nothing still in use is
@@ -84,14 +93,10 @@ Still to decide outside a step: 2 (encoder fairness), 8 (headline metric), 15 (S
     (README with setup and quick start, architecture of the method, configuration and preset
     reference, metrics (METRICS.md), how to reproduce every table and figure).
 
-19. **`routing/hit_rate` is misleading when contexts mix phases.** A hit means "routed to a context
-    the phase was trained into", so a catch-all context that received uploads from every phase
-    makes every route a hit. Seen in `trained_signature` (metrics_check2): hit rate 1.0, all 50
-    test vehicles routed to context 0, routed accuracy 0.16 vs oracle 0.48. Add context purity
-    (share of a context's uploads from its dominant phase) and a strict hit (routed to the context
-    holding most of that phase's uploads). *Step 6.*
-
 ## Resolved
+- 10, 11 (step 5, c74c9bd): simulated discrete-event clock (default) with measured per-sample costs,
+  seeded vehicle slowdown and payload-based network time; wall clock kept as a mode; staleness in
+  model versions; the signature's compute and upload are charged to each job.
 - ResNet did not learn: averaged BN statistics + slow base. Fixed by BN re-estimation on arrival +
   ImageNet initialisation (d474553).
 - Context detection from trained-model signatures fails: replaced by a fixed encoder + t^2 rule,

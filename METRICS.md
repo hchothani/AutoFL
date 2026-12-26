@@ -13,14 +13,16 @@ Every key below is identical in the async and sync runners (`utils/run_log.py`).
 | `.../results.yaml` | The final evaluation: every key below prefixed with `final/`. |
 | `.../context_phase_assignments.csv` | Async only. Training uploads per context (rows) and phase (columns). |
 | `.../routing_test_vehicles.csv` | Async only, routed evaluation, final state. One row per test vehicle: `phase`, `vehicle`, `size` (samples), `routed` (context), `hit` (1 = routed to a context its phase was trained into, 0 = not, -1 = phase not trained yet), `stat` (t² or cosine distance to the routed context), `margin` (gap to the runner-up), `accuracy`. |
-| `.../upload_log.csv` | Async only. One row per training upload, in arrival order: `context`, `phase`, `stat` (to the nearest existing context; empty for the very first), `opened_new`. |
+| `.../upload_log.csv` | Async only. One row per training upload, in the order applied: `upload` (count), `sim_time` (clock seconds), `wall_time` (real seconds, evaluation excluded), `vehicle`, `phase`, `context`, `stat` (to the nearest existing context at arrival; empty for the very first), `opened_new`, `staleness_base`, `staleness_adapter` (unit: `asynchronous.staleness`), `job_s` (the job's duration in the system model). |
+| `.../system.json` | Async only. The system model of the run: the measured per-sample cost profile, `system.*` settings, each vehicle's slowdown factor, payload bytes. |
 | `wandb/run-<date>-<id>/` | W&B's local copy of the run (gitignored). Kept even when offline (`wb.mode=offline`, sync later with `wandb sync`). |
 | W&B `<wb.entity>/<wb.project>`, group `wb.group` | The same keys as `metrics.csv` (x-axis: `step` = evaluation index); `final/*` in the run summary; two tables logged once at the end: `context/assignments` and `routing/test_vehicles`. |
 
 ## Keys logged at every evaluation
 
-Evaluations run every `asynchronous.eval_interval` seconds of training (async; evaluation time is
-not charged to the training clock) or after every round (sync). Test data: each phase's test set.
+Evaluations run every `asynchronous.eval_every` seconds on the run's clock (async; simulated
+seconds by default, `asynchronous.clock`; evaluation time is never charged to training) or after
+every round (sync). Test data: each phase's test set.
 
 ### Classification: `eval/*`
 | Key | Meaning |
@@ -71,7 +73,12 @@ routed context itself (e.g. a phase split into small contexts), not from routing
 |---|---|
 | `train/loss` | Mean local training loss of the vehicles that uploaded since the last evaluation (sync: the last round, weighted by samples). |
 | `train/uploads` | Uploads applied so far. |
-| `train/time` | Seconds of training so far (evaluation time excluded). |
+| `train/sim_time` | Clock seconds of training so far: simulated seconds (`clock=simulated`), or real seconds x `system.compute_scale` (`clock=wall`). Sync: simulated time, each round as long as its slowest vehicle's job. The x-axis for time comparisons. |
+| `train/wall_time` | Real seconds of training so far (evaluation excluded). For reference only: depends on the machine and its load. |
+| `train/staleness_base_mean` | Async: mean staleness of the uploads since the last evaluation, for the shared base (`asynchronous.staleness=versions`: base updates between the vehicle's dispatch and its upload). |
+| `train/staleness_adapter_mean` | The same for the adapter the upload was mixed into (updates of that context's adapter). |
+| `comm/bytes_down` | Bytes sent to vehicles so far (model downloads). |
+| `comm/bytes_up` | Bytes received from vehicles so far (model uploads + signatures). |
 | `train/phase` | The phase the simulation is in. |
 | `train/round` | Sync only: the round. |
 | `eval/time_s` | Async only: how long this evaluation took. |
@@ -79,4 +86,5 @@ routed context itself (e.g. a phase split into small contexts), not from routing
 ## Final evaluation: `final/*`
 After training ends the RSU's final state is evaluated once more. Every key above is stored with a
 `final/` prefix in `results.yaml` and in the W&B run summary (e.g. `final/eval/accuracy`). The sync
-runner's final evaluation is its last round's.
+runner's final evaluation is its last round's. Async finals also carry `train/staleness_{base,adapter}_{mean,max}`
+over the whole run.
