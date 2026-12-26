@@ -153,6 +153,16 @@ def test_corrupted_dataset_is_deterministic_per_image_and_renormalised():
     assert not torch.equal(other_seed, x1)
 
 
+def test_corruption_is_fixed_by_the_original_image_not_the_subset_position():
+    base = FakeImages(30)
+    a = CorruptedDataset(torch.utils.data.Subset(base, [3, 7, 9]), "night", 4, seed=1)
+    b = CorruptedDataset(torch.utils.data.Subset(base, [9, 3]), "night", 4, seed=1)
+    assert torch.equal(a[2][0], b[0][0]) and torch.equal(a[0][0], b[1][0])   # same image, same corruption
+    c = CorruptedDataset(torch.utils.data.Subset(base, [5, 7]), "night", 4, seed=1)
+    assert torch.equal(c[1][0], a[1][0])                                     # image 7 in both
+    assert not torch.equal(c[0][0], a[0][0])                                 # first slot, different images
+
+
 def test_signature_transform_swap_reaches_root_through_corruption():
     from core.signature import root_dataset
     base = FakeImages(10)

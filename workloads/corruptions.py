@@ -2,8 +2,9 @@
 
 CIFAR-10-C-style corruptions (Hendrycks & Dietterich, 2019), applied on the fly to any workload
 (1 or 3 channels, any size), on the image in [0, 1] before normalisation. Each image's corruption
-is fixed by (seed, domain, index), so a test image looks the same at every evaluation and a
-training image the same in every epoch (augmentation still varies).
+is fixed by (seed, domain, index of the image in the original dataset), so a test image looks the
+same at every evaluation, a training image the same in every epoch (augmentation still varies), and
+two vehicles never share a noise pattern unless they hold the same image.
 
     clear  no change
     night  darker + sensor noise
@@ -17,7 +18,7 @@ from typing import Callable, Dict
 
 import torch
 import torch.nn.functional as F
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, Subset
 from torchvision import transforms
 
 
@@ -78,6 +79,14 @@ def _find_normalize(ds):
     return None, None
 
 
+def root_index(ds, i: int) -> int:
+    """Index in the original dataset of item i of a (possibly nested) Subset."""
+    while isinstance(ds, Subset):
+        i = int(ds.indices[i])
+        ds = ds.dataset
+    return int(i)
+
+
 class CorruptedDataset(Dataset):
     """Wraps a dataset whose items are normalised image tensors: un-normalises, corrupts, re-normalises.
     `dataset` is kept as an attribute so the root dataset (and its transform) stays reachable."""
@@ -98,7 +107,7 @@ class CorruptedDataset(Dataset):
         x, y = self.dataset[i]
         if self.domain == "clear":
             return x, y
-        g = torch.Generator().manual_seed((self.seed * 1_000_003 + int(i)) % (2 ** 63))
+        g = torch.Generator().manual_seed((self.seed * 1_000_003 + root_index(self.dataset, i)) % (2 ** 63))
         if self.mean is not None:
             x01 = x * self.std + self.mean
             return (corrupt(x01, self.domain, self.severity, g) - self.mean) / self.std, y
