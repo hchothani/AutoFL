@@ -102,9 +102,9 @@ def main():
     cfg = load_config("config/config.yaml", args.exp, ["eval.routing=oracle", "eval.primary=oracle",
                      # the learnability simulation uses the legacy upload-time assignment
                      "context.signature=trained", "context.rule=cosine", *args.overrides])
-    if cfg.context.threshold == "auto":
-        cfg.context.threshold = 2.0 if args.mode == "bank" else 0.35
-        print("[learnability] context.threshold=auto -> 2.0 (single context); pass a number to change")
+    if args.mode == "bank" and not any(o.startswith("context.threshold=") for o in args.overrides):
+        cfg.context.threshold = 2.0
+        print("[learnability] context.threshold -> 2.0 (single context); pass a number to change")
     seed_everything(cfg.seed, cfg.deterministic)
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 

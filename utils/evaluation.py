@@ -22,7 +22,8 @@ Two ways of deciding WHICH adapter a test sample is evaluated with (`eval.routin
 
 Metrics per mode: accuracy, phase_<p>_accuracy (classification). The routed mode also returns
 routing diagnostics: hit_rate / phase_<p>_hit_rate (share of test vehicles sent to a context their
-phase was trained into; only phases already trained), contexts_used, stat_mean (statistic to the
+phase was trained into; only phases already trained), strict_hit_rate (share sent to the context
+holding most of their phase's uploads), contexts_used, stat_mean (statistic to the
 routed context), margin_mean (gap to the runner-up). See METRICS.md.
 
 BatchNorm (client.bn_recalibration): with "arrival" every test vehicle re-estimates the BN running
@@ -41,6 +42,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 from core.training import recalibrate_bn
+from utils.cl_metrics import dominant_context
 from utils.compression_utils import find_classifier_module
 from utils.prototypes import cosine_distance, finalize_prototype, flatten_features, unpack_batch
 
@@ -89,27 +91,15 @@ class BankSnapshot:
 
 @dataclass
 class CLTracker:
-    """avg_seen_acc and (provisional) BWT for one evaluation mode.
-
-    avg_seen_acc: mean accuracy over the phases trained so far.
-    bwt (PROVISIONAL, replaced by an accuracy matrix in roadmap step 6): mean over past phases of
-      (accuracy now - best accuracy observed while that phase was current). Unreliable when
-      evaluations are about as far apart as a phase is long."""
+    """avg_seen_acc for one evaluation mode: mean accuracy over the phases trained so far (the
+    curve between phase ends; backward transfer and forgetting come from the accuracy matrix at
+    phase ends, utils/cl_metrics.py)."""
     num_phases: int
-    max_acc: List[float] = field(default_factory=list)
     seen: Set[int] = field(default_factory=set)
-
-    def __post_init__(self):
-        self.max_acc = [0.0] * self.num_phases
 
     def update(self, current_phase: int, phase_accs: List[float]) -> Dict[str, float]:
         self.seen.add(current_phase)
-        self.max_acc[current_phase] = max(self.max_acc[current_phase], phase_accs[current_phase])
-        bwt = 0.0
-        if current_phase > 0:
-            bwt = sum(phase_accs[p] - self.max_acc[p] for p in range(current_phase)) / current_phase
-        avg_seen = sum(phase_accs[p] for p in self.seen) / len(self.seen)
-        return {"bwt": bwt, "avg_seen_acc": avg_seen}
+        return {"avg_seen_acc": sum(phase_accs[p] for p in self.seen) / len(self.seen)}
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -409,10 +399,11 @@ class Evaluator:
         metrics: Dict[str, float] = {}
         records: List[Dict[str, Any]] = []
         used: Set[Any] = set()
-        hits_all, scored_all = 0, 0
+        hits_all, strict_all, scored_all = 0, 0, 0
         for p in range(P):
             labels = self.labels[p]
             trained_ctx = snap.phase_to_context.get(p, set())
+            dominant = dominant_context(snap.assignment_counts, p)
             hits, scored = 0, 0
             for v, (k, stat, margin) in enumerate(routes[p]):
                 idx = self.vehicle_samples[p][v]
@@ -426,11 +417,14 @@ class Evaluator:
                 losses[p] += F.cross_entropy(logits, y, reduction="sum").item()
                 used.add(k)
                 hit = int(k in trained_ctx) if trained_ctx else -1
+                strict = int(k == dominant) if (trained_ctx and dominant is not None) else -1
                 if trained_ctx:
                     hits += hit
+                    strict_all += max(strict, 0)
                     scored += 1
                 records.append({"phase": p, "vehicle": v, "size": int(idx.numel()), "routed": k, "hit": hit,
-                                "stat": stat, "margin": margin, "accuracy": c / idx.numel()})
+                                "strict_hit": strict, "stat": stat, "margin": margin,
+                                "accuracy": c / idx.numel()})
             # hit rate is only defined for phases the RSU has already trained on
             if trained_ctx:
                 metrics[f"phase_{p}_hit_rate"] = hits / max(scored, 1)
@@ -440,6 +434,7 @@ class Evaluator:
         metrics.update(acc_metrics)
         if scored_all:
             metrics["hit_rate"] = hits_all / scored_all
+            metrics["strict_hit_rate"] = strict_all / scored_all
         metrics["contexts_used"] = float(len(used))
         stats = [r["stat"] for r in records if np.isfinite(r["stat"])]
         if stats:

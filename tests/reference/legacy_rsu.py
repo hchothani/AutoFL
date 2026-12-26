@@ -145,7 +145,7 @@ def build_legacy(cfg, model_fn, train_loaders, device):
     # ── Context bank state ────────────────────────────────────────────────────
     server_context_prototypes: Dict[int, np.ndarray] = {}
     next_context_id = 0
-    context_distance_threshold = float(cfg.context.threshold)  # resolved from 'auto' in main.py
+    context_distance_threshold = float(cfg.context.threshold)
     context_assignments: Dict[int, int] = {}   
 
     # ### --- ENSEMBLE CHANGE: Upgrade to a SET to track all contexts seen in a phase --- ###

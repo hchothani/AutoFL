@@ -26,7 +26,7 @@ def test_base_config_loads_with_current_values():
     assert cfg.scenario.workload == "cifar10" and cfg.scenario.num_phases == 5 and cfg.scenario.num_vehicles == 5
     assert cfg.client.optimizer.lr == 0.01 and cfg.client.local_epochs == 3 and cfg.client.batch_size == 32
     assert cfg.base.mixing_alpha == 0.1 and cfg.adapters.mixing_alpha == 0.9
-    assert cfg.context.prototype.ema == 0.9 and cfg.context.threshold == "auto"
+    assert cfg.context.prototype.ema == 0.9 and cfg.context.threshold == 0.35
     assert cfg.scheduler.strategy == "round_robin" and cfg.asynchronous.max_workers == 5
     assert cfg.eval.batch_size == 128 and cfg.runtime.num_classes is None
 
@@ -125,7 +125,7 @@ def test_struct_mode_blocks_new_keys_after_load():
     with pytest.raises(Exception):
         cfg.scenario.new_key = 1
     cfg.runtime.num_classes = 10  # runtime fields are settable by main.py
-    cfg.context.threshold = 0.42  # resolved threshold replaces "auto"
+    cfg.context.threshold = 0.42
 
 
 # ── benchmark_24 configs ───────────────────────────────────────────────────────

@@ -159,6 +159,15 @@ def test_test_vehicles_are_routed_by_signature_to_the_right_context():
                    signature_fn=lambda imgs: MAKER(imgs.cpu().double().numpy()))
     res = ev.evaluate(server.snapshot())
     routed = res["routed"][1]
-    assert routed["accuracy"] == 1.0 and routed["hit_rate"] == 1.0
+    assert routed["accuracy"] == 1.0 and routed["hit_rate"] == 1.0 and routed["strict_hit_rate"] == 1.0
     assert res["oracle"][1]["accuracy"] == 1.0
     assert {r["routed"] for r in ev.last_routing if r["phase"] == 1} == {1}
+
+    # Context 0 now also holds most of phase 1's uploads: routing phase 1 to context 1 is still a
+    # hit (phase 1 was trained into it) but not a strict hit (it is not phase 1's dominant context)
+    snap = server.snapshot()
+    snap.phase_to_context[1] = {0, 1}
+    snap.assignment_counts[(0, 1)] = 100
+    routed = ev.evaluate(snap)["routed"][1]
+    assert routed["hit_rate"] == 1.0 and routed["strict_hit_rate"] == pytest.approx(0.5)
+    assert {r["strict_hit"] for r in ev.last_routing if r["phase"] == 1} == {0}

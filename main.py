@@ -31,7 +31,6 @@ from utils.logger import generate_run_name
 from utils.run_log import capture_output
 from utils.model_factory import get_model_fn
 from utils.seeding import seed_everything
-from utils.threshold_utils import resolve_context_threshold
 from runners.async_runner import run_async_simulation
 from runners.sync_runner import run_sync_simulation
 
@@ -130,10 +129,9 @@ def main():
         print("[Method] mode=sync runs Flower FedAvg on the whole model: context, adapters, base/adapter mixing "
               "and scheduler settings are not used by the sync runner yet (roadmap step 8).")
 
-    # Context threshold (auto -> regression formula): only the cosine rule (and the sync runner's
-    # context log) use it, and only when contexts are identified at all
+    # Context threshold: a fixed number, used only by the cosine rule (and the sync runner's context log)
     if cfg.context.enabled and (cfg.context.rule == "cosine" or cfg.mode == "sync"):
-        resolve_context_threshold(cfg, test_model, global_test_loaders, device)
+        print(f"[Context] signature={cfg.context.signature} rule=cosine threshold={cfg.context.threshold}")
     elif cfg.context.enabled:
         print(f"[Context] signature={cfg.context.signature} rule={cfg.context.rule} k={cfg.context.k} "
               f"(context.threshold unused)")
@@ -141,7 +139,7 @@ def main():
         print("[Context] disabled (context.enabled=false): every vehicle uses context 0")
     del test_model
 
-    # Run directory + full record of what ran (after threshold resolution, so tau is concrete)
+    # Run directory + full record of what ran
     run_dir = prepare_run_directory(cfg)
     for tee in tees:
         tee.attach(run_dir / "stdout.log")

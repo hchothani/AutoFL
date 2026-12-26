@@ -190,7 +190,7 @@ class ContextCfg:
     # cosine: cosine distance between mean signatures; new context when >= threshold.
     rule: str = "t2"
     k: float = 4.0
-    threshold: Any = "auto"              # rule=cosine only: float in (0, 2] or "auto" (regression formula)
+    threshold: Any = 0.35                # rule=cosine only: cosine distance in (0, 2] (fixed; never fit on test data)
     prototype: PrototypeCfg = field(default_factory=PrototypeCfg)
 
 
@@ -302,7 +302,7 @@ LEGACY_KEYS: Dict[str, str] = {
     "dataset.*": "scenario.*",
     "context.target_proto_dim": _REMOVED,
     "context.compression.*": "context.prototype.compression.*",
-    "context.auto_threshold": "context.threshold: auto",
+    "context.auto_threshold": "context.threshold (a number; 'auto' was removed: it was fit on test data)",
     "lora.target_modules": "removed: it was ignored (every Linear/Conv2d is wrapped)",
     "lora.*": "adapters.lora.*",
     "async.enabled": "mode: async | sync",
@@ -523,18 +523,23 @@ def validate(cfg: DictConfig) -> None:
 
     tau = cfg.context.threshold
     if isinstance(tau, str):
-        if tau.strip().lower() != "auto":
+        if tau.strip().lower() == "auto":
+            errors.append("context.threshold=auto was removed: its regression formula was fit on test data. "
+                          "Use a number (0.35 is what auto resolved to in every run so far)")
+            tau = None
+        else:
             try:
                 tau = float(tau)
             except ValueError:
-                errors.append(f"context.threshold={tau!r} must be a number in (0, 2] or 'auto'")
+                errors.append(f"context.threshold={tau!r} must be a number in (0, 2]")
+                tau = None
     if isinstance(tau, (int, float)) and not isinstance(tau, bool):
         if not 0.0 < float(tau) <= 2.0:
             errors.append(f"context.threshold={tau} must be in (0, 2]")
         else:
             cfg.context.threshold = float(tau)
-    elif not isinstance(tau, str):
-        errors.append(f"context.threshold={tau!r} must be a number in (0, 2] or 'auto'")
+    elif tau is not None:
+        errors.append(f"context.threshold={tau!r} must be a number in (0, 2]")
 
     positives = {
         "scenario.num_phases": cfg.scenario.num_phases,

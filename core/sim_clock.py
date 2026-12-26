@@ -23,7 +23,7 @@ import json
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -222,3 +222,18 @@ def build_system_model(cfg, model_fn: Callable, train_loaders, device: torch.dev
         bytes_down=nbytes, bytes_up=nbytes,
         signature_bytes=2 * signature_dim * 4 if signature_dim else 0,  # float32 mean + variance
     )
+
+
+def eval_schedule(budget: float, eval_every: float, num_phases: int) -> List[Tuple[float, Optional[int]]]:
+    """Evaluation times of the simulated clock, in order: every eval_every seconds up to the
+    budget, plus the end of each phase but the last (the final evaluation records the last).
+    Each entry is (time, phase that ends at that time or None); a periodic evaluation that falls
+    on a phase end is merged into it."""
+    events: Dict[float, Optional[int]] = {}
+    k = 1
+    while k * eval_every <= budget + 1e-9:
+        events[round(k * eval_every, 9)] = None
+        k += 1
+    for p in range(num_phases - 1):
+        events[round(budget * (p + 1) / num_phases, 9)] = p
+    return sorted(events.items())

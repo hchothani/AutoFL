@@ -3,6 +3,7 @@ import collections.abc
 collections.Sequence = collections.abc.Sequence
 
 import time
+from pathlib import Path
 import json
 from typing import Dict, Optional, Tuple, List, Union
 import numpy as np
@@ -13,7 +14,8 @@ import torch
 from clients.sync_client import SyncSimulatedClient
 from core.sim_clock import build_system_model
 from utils.evaluation import CLTracker
-from utils.run_log import RunLog, eval_rows
+from utils.cl_metrics import AccuracyMatrix
+from utils.run_log import RunLog, cl_rows, eval_rows, save_csv
 from utils.seeding import derive_seed, seed_everything
 
 def calculate_cosine_distance(vec_a: np.ndarray, vec_b: np.ndarray) -> float:
@@ -91,6 +93,10 @@ def run_sync_simulation(cfg, model_fn, train_loaders, test_loaders, global_test_
     # Single model: evaluated as one mode, "global" (eval/global/..., headline eval/accuracy)
     runlog = RunLog(run_dir, wandb_enabled)
     tracker = {"global": CLTracker(num_phases)}
+    matrices = {"global": AccuracyMatrix(num_phases)}
+    # round after which phase p ends (the last phase ends with the last round)
+    phase_end_round = {(p + 1) * rounds_per_phase: p for p in range(num_phases - 1)}
+    phase_end_round[num_rounds] = num_phases - 1
     strategy_ref = {}
 
     print(f"\n[Sync Runner] Initializing synchronous simulation for {num_rounds} rounds...")
@@ -144,6 +150,8 @@ def run_sync_simulation(cfg, model_fn, train_loaders, test_loaders, global_test_
         results = {"global": (avg_loss, {"accuracy": avg_accuracy, **metrics_dict})}
         log_dict = eval_rows(results, "global", tracker if server_round > 0 else None,
                              current_phase if server_round > 0 else None, num_phases)
+        if server_round in phase_end_round:
+            log_dict.update(cl_rows(matrices, phase_end_round[server_round], results, "global", num_phases))
         strategy = strategy_ref.get("strategy")
         log_dict.update({
             "train/round": float(server_round),
@@ -151,6 +159,9 @@ def run_sync_simulation(cfg, model_fn, train_loaders, test_loaders, global_test_
             "train/sim_time": float(strategy.sim_time) if strategy is not None else 0.0,
             "comm/bytes_down": float(strategy.bytes_down) if strategy is not None else 0.0,
             "comm/bytes_up": float(strategy.bytes_up) if strategy is not None else 0.0,
+            **({"comm/mb_per_upload": (strategy.bytes_down + strategy.bytes_up) / 1e6
+                / (server_round * int(num_clients * cfg.synchronous.fraction_fit))}
+               if strategy is not None and server_round > 0 else {}),
             "train/phase": float(current_phase),
             "train/uploads": float(server_round * int(num_clients * cfg.synchronous.fraction_fit)),
         })
@@ -228,4 +239,9 @@ def run_sync_simulation(cfg, model_fn, train_loaders, test_loaders, global_test_
     
     # 5. Final metrics: the last round's evaluation (Flower evaluates after every round)
     final_row = {k: v for k, v in runlog.rows[-1].items() if k != "step"} if runlog.rows else {}
+    cols = ["mode", "after_phase"] + [f"phase_{p}" for p in range(num_phases)]
+    rows = [["global"] + r for r in matrices["global"].table()]
+    runlog.table("cl/accuracy_matrix", cols, rows)
+    if run_dir is not None:
+        save_csv(Path(run_dir) / "accuracy_matrix.csv", cols, rows)
     return runlog.final(final_row)

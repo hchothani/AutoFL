@@ -22,7 +22,7 @@ def test_eval_rows_namespaces():
     row = eval_rows(RESULTS, "routed", trackers, 1, 2)
     assert row["eval/accuracy"] == 0.7 and row["eval/avg_seen_acc"] == 0.6   # headline = primary mode
     assert row["eval/oracle/accuracy"] == 0.8 and row["eval/routed/phase_1_accuracy"] == 0.6
-    assert row["eval/routed/loss"] == 0.6 and "eval/oracle/bwt" in row
+    assert row["eval/routed/loss"] == 0.6 and not any("bwt" in k for k in row)   # bwt: accuracy matrix only
     assert row["routing/hit_rate"] == 1.0 and row["routing/phase_0_hit_rate"] == 1.0
     assert row["routing/contexts_used"] == 2.0 and row["routing/stat_mean"] == 1.1
     assert not any(k.startswith("eval/routed/") and "hit_rate" in k for k in row)

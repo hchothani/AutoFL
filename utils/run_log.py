@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
 # Keys of the routed evaluation that describe routing (logged as routing/<key>), not classification.
-ROUTING_KEYS = ("hit_rate", "contexts_used", "stat_mean", "margin_mean")
+ROUTING_KEYS = ("hit_rate", "strict_hit_rate", "contexts_used", "stat_mean", "margin_mean")
 
 
 def _is_routing_key(key: str) -> bool:
@@ -30,9 +30,10 @@ def eval_rows(results: Dict[str, tuple], primary: str, trackers: Optional[Dict[s
     """{mode: (loss, metrics)} -> flat keys.
 
     eval/accuracy, eval/avg_seen_acc        headline (the primary mode)
-    eval/<mode>/{loss, accuracy, phase_<p>_accuracy, avg_seen_acc, bwt}
-    routing/{hit_rate, phase_<p>_hit_rate, contexts_used, stat_mean, margin_mean}   (routed mode)
-    trackers/phase None (evaluation before any training): no avg_seen_acc / bwt."""
+    eval/<mode>/{loss, accuracy, phase_<p>_accuracy, avg_seen_acc}
+    routing/{hit_rate, strict_hit_rate, phase_<p>_hit_rate, contexts_used, stat_mean, margin_mean}  (routed)
+    trackers/phase None (evaluation before any training): no avg_seen_acc.
+    Backward transfer / forgetting: cl_rows (accuracy matrix at phase ends)."""
     row: Dict[str, float] = {}
     for mode, (loss, metrics) in results.items():
         metrics = dict(metrics)
@@ -46,6 +47,21 @@ def eval_rows(results: Dict[str, tuple], primary: str, trackers: Optional[Dict[s
             row["eval/accuracy"] = float(metrics["accuracy"])
             if "avg_seen_acc" in metrics:
                 row["eval/avg_seen_acc"] = float(metrics["avg_seen_acc"])
+    return row
+
+
+def cl_rows(matrices: Dict[str, Any], phase: int, results: Dict[str, tuple], primary: str,
+            num_phases: int) -> Dict[str, float]:
+    """Records the end of `phase` in each mode's accuracy matrix (utils/cl_metrics.py) ->
+    cl/<mode>/{acc, bwt, forgetting}, plus the primary mode's as the headline cl/{acc, bwt, forgetting}.
+    bwt and forgetting appear from the end of the second phase on."""
+    row: Dict[str, float] = {"cl/phase_end": float(phase)}
+    for mode, (_, metrics) in results.items():
+        accs = [metrics[f"phase_{p}_accuracy"] for p in range(num_phases)]
+        for k, v in matrices[mode].record(phase, accs).items():
+            row[f"cl/{mode}/{k}"] = float(v)
+            if mode == primary:
+                row[f"cl/{k}"] = float(v)
     return row
 
 

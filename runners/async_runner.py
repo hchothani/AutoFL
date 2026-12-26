@@ -23,11 +23,12 @@ from flwr.common import Code, FitRes, Status, ndarrays_to_parameters, parameters
 
 from core.scheduler import VehicleScheduler
 from core.server import RSUServer
-from core.sim_clock import build_system_model
+from core.sim_clock import build_system_model, eval_schedule
 from core.training import compute_prototype, load_arrays, local_train, model_arrays, recalibrate_bn
 from utils.config import to_plain_dict
 from utils.evaluation import CLTracker, Evaluator
-from utils.run_log import RunLog, eval_rows, save_csv
+from utils.cl_metrics import AccuracyMatrix, context_quality
+from utils.run_log import RunLog, cl_rows, eval_rows, save_csv
 from utils.seeding import derive_seed, seed_everything
 
 
@@ -139,7 +140,26 @@ def assignment_rows(contexts: List[int], matrix: np.ndarray) -> List[List[int]]:
     return [[int(c), int(p), int(matrix[i, p])] for i, c in enumerate(contexts) for p in range(matrix.shape[1])]
 
 
-ROUTING_COLUMNS = ["phase", "vehicle", "size", "routed", "hit", "stat", "margin", "accuracy"]
+def accuracy_matrix_rows(matrices: Dict[str, Any], num_phases: int) -> Tuple[List[str], List[List[Any]]]:
+    """Long table of every mode's accuracy matrix: one row per (mode, end of phase i)."""
+    cols = ["mode", "after_phase"] + [f"phase_{p}" for p in range(num_phases)]
+    return cols, [[mode] + row for mode, m in matrices.items() for row in m.table()]
+
+
+def format_accuracy_matrix(matrices: Dict[str, Any], primary: str) -> str:
+    m = matrices[primary]
+    if not m.rows:
+        return "  [Accuracy matrix] (no phase ended)"
+    lines = [f"  [Accuracy matrix: {primary}] row = end of phase i, column = test data of phase j"]
+    for row in m.table():
+        lines.append(f"  [Accuracy matrix] after phase {int(row[0])}: " + " ".join(f"{a:.3f}" for a in row[1:]))
+    met = m.metrics()
+    lines.append("  [Accuracy matrix] " + ", ".join(f"{k} {v:+.4f}" if k != "acc" else f"{k} {v:.4f}"
+                                                  for k, v in met.items()))
+    return "\n".join(lines)
+
+
+ROUTING_COLUMNS = ["phase", "vehicle", "size", "routed", "hit", "strict_hit", "stat", "margin", "accuracy"]
 
 
 def routing_rows(records: List[Dict[str, Any]]) -> List[List[Any]]:
@@ -264,6 +284,7 @@ def run_async_simulation(
     evaluator = Evaluator(global_model, global_test_loaders, device, eval_dict, comp_dict,
                           bn_recalibration=cfg.client.bn_recalibration, signature_fn=signature_fn)
     cl_trackers = {mode: CLTracker(num_phases) for mode in evaluator.modes}
+    matrices = {mode: AccuracyMatrix(num_phases) for mode in evaluator.modes}   # rows at phase ends
     print(f"[Eval] Routing modes: {evaluator.modes} | primary: {evaluator.primary} "
           f"| test vehicle size: {evaluator.vehicle_size} | BN recalibration: {evaluator.bn_recalibration} "
           f"| oracle ensemble: {evaluator.oracle_ensemble}")
@@ -271,8 +292,17 @@ def run_async_simulation(
     runlog = RunLog(run_dir, wandb_enabled)
 
     def context_row() -> Dict[str, float]:
+        contexts, matrix = server.assignment_matrix()
+        counts = {(c, p): int(matrix[i, p]) for i, c in enumerate(contexts) for p in range(matrix.shape[1])}
         return {"context/total": float(server.num_contexts),
-                **{f"context/{k}": v for k, v in server.upload_distance_stats().items()}}
+                **{f"context/{k}": v for k, v in server.upload_distance_stats().items()},
+                **{f"context/{k}": v for k, v in context_quality(counts).items()}}
+
+    def comm_row() -> Dict[str, float]:
+        row = {"comm/bytes_down": float(stats["bytes_down"]), "comm/bytes_up": float(stats["bytes_up"])}
+        if server.update_count:
+            row["comm/mb_per_upload"] = (stats["bytes_down"] + stats["bytes_up"]) / 1e6 / server.update_count
+        return row
 
     # ── Ray worker pool ───────────────────────────────────────────────────────
     if not ray.is_initialized():
@@ -372,7 +402,9 @@ def run_async_simulation(
             server.abandon(vehicle)
             scheduler.release(vehicle)
 
-    def log_eval(clock_t: float) -> None:
+    def log_eval(clock_t: float, phase_end: Optional[int] = None) -> None:
+        """One evaluation at clock time clock_t; phase_end = p also records row p of the accuracy
+        matrices (the evaluation at the end of phase p)."""
         current["eval"] += 1
         t_eval = time.time()
         results = evaluator.evaluate(server.snapshot())
@@ -380,14 +412,15 @@ def run_async_simulation(
         wall["paused"] += eval_s
         # phase = newest phase a vehicle has been dispatched in (as before: phases start with a dispatch)
         row = eval_rows(results, evaluator.primary, cl_trackers, current["phase"], num_phases)
+        if phase_end is not None:
+            row.update(cl_rows(matrices, phase_end, results, evaluator.primary, num_phases))
         row.update({
             "train/uploads": float(server.update_count),
             "train/sim_time": clock_t,
             "train/wall_time": wall_elapsed(),
             "train/phase": float(current["phase"]),
             "eval/time_s": eval_s,
-            "comm/bytes_down": float(stats["bytes_down"]),
-            "comm/bytes_up": float(stats["bytes_up"]),
+            **comm_row(),
             **context_row(),
         })
         if window["loss"]:
@@ -408,7 +441,9 @@ def run_async_simulation(
         print(
             f"\n[t={clock_t:.1f}s | wall {row['train/wall_time']:.1f}s] Evaluation {current['eval']} "
             f"(eval took {eval_s:.1f}s): [{evaluator.primary}] Accuracy: {row['eval/accuracy']:.4f}, "
-            f"BWT (provisional): {row[f'eval/{evaluator.primary}/bwt']:.4f} "
+            + (f"| end of phase {phase_end}: ACC {row['cl/acc']:.4f}"
+               + (f", BWT {row['cl/bwt']:+.4f}, forgetting {row['cl/forgetting']:.4f} " if "cl/bwt" in row else " ")
+               if phase_end is not None else "")
             + (f"| train loss {row['train/loss']:.4f} " if "train/loss" in row else "")
             + f"| uploads {server.update_count} | Contexts: {server.num_contexts}\n  [Eval] {mode_summary}"
         )
@@ -438,7 +473,18 @@ def run_async_simulation(
                   f"{next_vehicle} to the freed worker. (Unique vehicles seen: {len(scheduler.seen)}/{num_vehicles})")
             dispatch(worker, next_vehicle, now)
 
-    next_eval = eval_every
+    # Evaluation schedule: every eval_every clock seconds, plus the end of each phase but the last
+    # (the last phase ends with the run; the final evaluation records it)
+    schedule = eval_schedule(budget, eval_every, num_phases)
+    ends = [budget * (p + 1) / num_phases for p in range(num_phases - 1)]
+    next_end = [0]
+
+    def run_due(limit: float) -> None:
+        """Simulated clock: every scheduled evaluation with time <= limit, in time order."""
+        while schedule and schedule[0][0] <= limit + 1e-9:
+            t, phase_end = schedule.pop(0)
+            log_eval(t, phase_end)
+
     if simulated:
         # ── Discrete-event loop: always apply the job with the earliest simulated finish ──
         # Ray keeps training every in-flight job in parallel; the runner waits for the one that
@@ -449,18 +495,15 @@ def run_async_simulation(
             finish = in_flight[task]["finish"]
             if finish > budget:
                 break
-            while next_eval <= finish:
-                log_eval(next_eval)
-                next_eval += eval_every
+            run_due(finish)
             worker, vehicle = in_flight[task]["worker"], in_flight[task]["vehicle"]
             apply(task, finish)
             handoff(worker, vehicle, finish)
-        while next_eval <= budget + 1e-9:
-            log_eval(next_eval)
-            next_eval += eval_every
+        run_due(budget)
         end_clock = budget
     else:
         # ── Wall clock: apply jobs in the order Ray finishes them ──────────────
+        next_wall_eval = eval_every
         while in_flight and wall_elapsed() * scale < budget:
             ready, _ = ray.wait(list(in_flight.keys()), num_returns=1, timeout=0.1)
             for task in ready:
@@ -468,9 +511,14 @@ def run_async_simulation(
                 now = wall_elapsed() * scale
                 apply(task, now)
                 handoff(worker, vehicle, now)
-            if wall_elapsed() * scale >= next_eval:
-                log_eval(wall_elapsed() * scale)
-                next_eval = wall_elapsed() * scale + eval_every
+            now = wall_elapsed() * scale
+            if next_end[0] < len(ends) and now >= ends[next_end[0]]:
+                log_eval(now, next_end[0])
+                next_end[0] += 1
+                next_wall_eval = wall_elapsed() * scale + eval_every
+            elif now >= next_wall_eval:
+                log_eval(now)
+                next_wall_eval = wall_elapsed() * scale + eval_every
         end_clock = min(wall_elapsed() * scale, budget)
     print(f"\n[Clock] training ended at t={end_clock:.1f}s (wall {wall_elapsed():.1f}s); "
           f"{len(in_flight)} jobs still in flight are discarded")
@@ -483,12 +531,12 @@ def run_async_simulation(
     # ── Final evaluation + records ────────────────────────────────────────────
     final_results = evaluator.evaluate(server.snapshot())
     final_row = eval_rows(final_results, evaluator.primary, cl_trackers, current["phase"], num_phases)
+    final_row.update(cl_rows(matrices, current["phase"], final_results, evaluator.primary, num_phases))
     final_row.update({
         "train/uploads": float(server.update_count),
         "train/sim_time": end_clock,
         "train/wall_time": wall_elapsed(),
-        "comm/bytes_down": float(stats["bytes_down"]),
-        "comm/bytes_up": float(stats["bytes_up"]),
+        **comm_row(),
         **context_row(),
     })
     if all_staleness["base"]:
@@ -505,7 +553,11 @@ def run_async_simulation(
         print(format_routing_summary(evaluator.last_routing, server.upload_distance_stats()))
     runlog.table("context/assignments", ["context", "phase", "uploads"], assignment_rows(contexts, matrix))
     runlog.table("routing/test_vehicles", ROUTING_COLUMNS, routing_rows(evaluator.last_routing))
+    matrix_cols, matrix_rows = accuracy_matrix_rows(matrices, num_phases)
+    runlog.table("cl/accuracy_matrix", matrix_cols, matrix_rows)
+    print(format_accuracy_matrix(matrices, evaluator.primary))
     if run_dir is not None:
+        save_csv(Path(run_dir) / "accuracy_matrix.csv", matrix_cols, matrix_rows)
         save_csv(Path(run_dir) / "context_phase_assignments.csv",
                  ["context"] + [f"phase_{p}" for p in range(matrix.shape[1])],
                  [[int(c)] + [int(n) for n in r] for c, r in zip(contexts, matrix)])
