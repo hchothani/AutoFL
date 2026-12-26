@@ -22,7 +22,7 @@ computed, and how to read it. The keys are identical in the async and sync runne
 | `outputs/<dd-mm-YYYY_HH-MM-SS>_<run-name>_<mode>/` | One folder per run (gitignored). The run name lists the experiment's main settings, `wall` if the wall clock was used, and any presets. |
 | `.../config.yaml` | The fully resolved configuration: every setting, plus `runtime.*` (dataset shape, presets applied, git commit, and whether the working tree had uncommitted changes). Enough to reproduce the run. |
 | `.../stdout.log` | Everything the run printed, from the first line. |
-| `.../metrics.csv` | One row per evaluation (`step` 0 = before any training), one column per key below. Rewritten after every evaluation, so it is usable while a run is going. |
+| `.../metrics.csv` | One row per evaluation (`step` 0 = before any training; the last row is the final evaluation), one column per key below. Rewritten after every evaluation, so it is usable while a run is going. |
 | `.../results.yaml` | The final evaluation: every key below prefixed with `final/`. |
 | `.../accuracy_matrix.csv` | The accuracy matrix of every evaluation mode (see "Continual learning"). Columns `mode`, `after_phase`, `phase_0` ... `phase_<P-1>`. |
 | `.../context_phase_assignments.csv` | Async only. Training uploads per context (rows) and phase (columns). |
@@ -173,10 +173,28 @@ From the system model (step 5): real payload sizes, counted when sent.
 ## Final evaluation: `final/*`
 
 After training ends, the RSU's final state is evaluated once more; this is also the end of the last
-phase, so it adds the last row of the accuracy matrix. Every key above is stored with a `final/`
-prefix in `results.yaml` and in the W&B run summary (e.g. `final/eval/accuracy`, `final/cl/acc`).
+phase, so it adds the last row of the accuracy matrix (and the last row of `metrics.csv`). Every key
+above is stored with a `final/` prefix in `results.yaml` and in the W&B run summary (e.g.
+`final/eval/accuracy`, `final/cl/acc`), except `avg_seen_acc`: at the end of a run it is exactly
+`cl/<mode>/acc`, so only the latter is kept.
 The sync runner's final evaluation is its last round's. Async finals also carry
 `train/staleness_{base,adapter}_{mean,max}` over the whole run.
+
+## Keys that repeat another on purpose
+
+Checked 2026-12-26 by recomputing every value from the raw run files (all matched). These keys
+carry the same number as another key, deliberately:
+
+| Key | Equals | Why it exists |
+|---|---|---|
+| `eval/accuracy`, `eval/avg_seen_acc`, `cl/{acc,bwt,forgetting}` | the primary mode's `eval/<mode>/...`, `cl/<mode>/...` | One key name shared by every method (routed for ours, global for FedAvg), so methods are compared on the same key. |
+| `eval/<mode>/avg_seen_acc` at a phase end | `cl/<mode>/acc` of that row | Between phase ends it is the only "phases learned so far" curve; not repeated in `final/*`. |
+| `eval/oracle/*` | `eval/routed/*` when every phase has one context and routing is perfect (e.g. iid) | Different whenever routing errs or a phase is split; the gap is the point. |
+| `comm/mb_per_upload` | (`comm/bytes_down` + `comm/bytes_up`) / `train/uploads` | Convenience: the cost of one update. |
+
+Close but not the same: `eval/<mode>/accuracy` (all test images pooled) and `cl/<mode>/acc` (mean
+over phases) are equal at the end of a run only when every phase has the same number of test images
+(CIFAR class-incremental). They differ on datasets with unequal classes (GTSRB, SVHN).
 
 **What to report in the paper:** `final/eval/accuracy` (pooled routed accuracy),
 `final/cl/acc`, `final/cl/bwt`, `final/cl/forgetting` (routed), the oracle counterparts as an

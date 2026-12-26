@@ -40,6 +40,9 @@ def test_run_log_writes_metrics_csv_with_every_key(tmp_path):
     assert [r["step"] for r in rows] == ["0", "1"]
     assert rows[0]["routing/hit_rate"] == "" and rows[1]["routing/hit_rate"] == "1.0"
     assert log.final({"eval/accuracy": 0.5}) == {"final/eval/accuracy": 0.5}
+    # with the accuracy matrix, avg_seen_acc (equal to cl/<mode>/acc at the end) is not repeated
+    out = log.final({"eval/avg_seen_acc": 0.7, "eval/routed/avg_seen_acc": 0.7, "cl/routed/acc": 0.7})
+    assert out == {"final/cl/routed/acc": 0.7}
 
 
 def test_old_mode_name_points_to_the_new_one():

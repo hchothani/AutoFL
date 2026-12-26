@@ -171,5 +171,5 @@ def test_eval_schedule_merges_phase_ends_and_skips_the_last():
     sched = eval_schedule(budget=100, eval_every=30, num_phases=4)
     assert sched == [(25.0, 0), (30.0, None), (50.0, 1), (60.0, None), (75.0, 2), (90.0, None)]
     merged = eval_schedule(budget=100, eval_every=25, num_phases=4)
-    assert merged == [(25.0, 0), (50.0, 1), (75.0, 2), (100.0, None)]
+    assert merged == [(25.0, 0), (50.0, 1), (75.0, 2)]   # 100 = budget: the final evaluation
     assert [p for _, p in eval_schedule(900, 10, 5) if p is not None] == [0, 1, 2, 3]

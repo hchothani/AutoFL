@@ -544,6 +544,7 @@ def run_async_simulation(
             vals = np.array(all_staleness[part])
             final_row[f"train/staleness_{part}_mean"] = float(vals.mean())
             final_row[f"train/staleness_{part}_max"] = float(vals.max())
+    runlog.log(final_row, step=current["eval"] + 1)   # the final state is also the last row of metrics.csv
     out = runlog.final(final_row)
 
     contexts, matrix = server.assignment_matrix()

@@ -80,6 +80,10 @@ class RunLog:
         self._write_csv()
 
     def final(self, row: Dict[str, Any]) -> Dict[str, Any]:
+        """final/* keys (W&B summary; returned for results.yaml). avg_seen_acc is left out when the
+        accuracy matrix is present: at the end of the run it equals cl/<mode>/acc."""
+        if any(k.startswith("cl/") for k in row):
+            row = {k: v for k, v in row.items() if not k.endswith("avg_seen_acc")}
         out = {f"final/{k}": v for k, v in row.items()}
         if self.wandb_enabled:
             import wandb

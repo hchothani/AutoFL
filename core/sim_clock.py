@@ -225,13 +225,14 @@ def build_system_model(cfg, model_fn: Callable, train_loaders, device: torch.dev
 
 
 def eval_schedule(budget: float, eval_every: float, num_phases: int) -> List[Tuple[float, Optional[int]]]:
-    """Evaluation times of the simulated clock, in order: every eval_every seconds up to the
-    budget, plus the end of each phase but the last (the final evaluation records the last).
+    """Evaluation times of the simulated clock, in order: every eval_every seconds before the
+    budget, plus the end of each phase but the last. The budget itself is not scheduled: the final
+    evaluation runs there (and records the end of the last phase).
     Each entry is (time, phase that ends at that time or None); a periodic evaluation that falls
     on a phase end is merged into it."""
     events: Dict[float, Optional[int]] = {}
     k = 1
-    while k * eval_every <= budget + 1e-9:
+    while k * eval_every < budget - 1e-9:
         events[round(k * eval_every, 9)] = None
         k += 1
     for p in range(num_phases - 1):
