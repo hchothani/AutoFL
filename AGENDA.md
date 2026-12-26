@@ -86,6 +86,10 @@ Still to decide outside a step: 2 (encoder fairness), 8 (headline metric), 15 (S
     detection itself is perfect (3 contexts, reuse 1.0). Needs: longer budgets, several seeds, the
     severity sweep (harder conditions), and class-incremental + domain shift combined. This decides
     how the paper frames the adapters (accuracy vs. isolation / safety). *Step 10.*
+    Suspects to separate in step 10: (a) BN re-estimation on arrival gives no_context a
+    per-condition normalisation anyway (AdaBN-style); test no_context + no_bn_recal and
+    full + no_bn_recal; (b) recurrence acts as replay for a shared model; test 5 distinct
+    conditions; (c) CIFAR-10 is easy (10 coarse classes, ImageNet-pretrained); CIFAR-100 / GTSRB.
 23. **A real driving dataset** (BDD100K weather and time of day, or similar) as the real-world
     benchmark, after the method is settled. The corruptions are CIFAR-10-C style stand-ins.
     *Step 11 or later.*
