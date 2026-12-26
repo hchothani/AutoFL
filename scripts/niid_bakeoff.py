@@ -18,6 +18,14 @@ Rules (the RSU sees one arriving signature at a time; nearest context first)
                 component of the context; new context if > delta (proportion-free by design)
   C4 merge      C0 assignment + consolidation every 5 arrivals: two contexts merge if the effect
                 size between their pooled means is < delta (keep the larger)
+  C5 classcond  class-conditional signatures: the vehicle (which has labels: it trains supervised)
+                sends per-class feature mean/var for each class it holds (>= 5 images). Statistic
+                = t^2 per class on the classes shared with the context, averaged (weighted by the
+                vehicle's counts); no shared class = novel. A different class mix of the same
+                context is invisible; new classes share nothing; a new condition shifts every
+                class. "+merge": every 5 arrivals, two contexts sharing classes whose per-class
+                t^2 <= k merge (joins e.g. a cats-only and a dogs-only context once a vehicle with
+                both arrives). Test vehicles (unlabeled) are routed by the pooled t^2, as today.
 
 Per setting x rule: contexts per true context (frag), purity, cross-merged uploads (uploads in a
 context whose majority true context is another: harmful), reuse of recurring contexts, routing
@@ -49,6 +57,8 @@ from workloads import load_workload  # noqa: E402
 from workloads.corruptions import CorruptedDataset, root_index  # noqa: E402
 
 CACHE = Path(".cache/bakeoff_features")
+LABELS = {}
+ONLY = ""
 OUT = Path("results/niid_bakeoff")
 ROUNDS = {5: 12, 20: 3}          # arrivals per vehicle per phase (~ a 900 s run)
 SEVERITY = 3                     # domain-IL: the milder default makes cross-context merges likelier
@@ -129,6 +139,100 @@ class Ctx:
         self.s2 = self.s2 + other.s2
         self.members.update(other.members)
         self.atoms = (self.atoms + other.atoms)[-256:]
+
+
+def class_stats(Z, y, min_n=5):
+    """{class: Signature} of a vehicle's features, classes with at least min_n images."""
+    out = {}
+    for c in np.unique(y):
+        Zc = Z[y == c].astype(np.float64)
+        if len(Zc) >= min_n:
+            out[int(c)] = sig_from(Zc)
+    return out
+
+
+class CCRule:
+    """C5: class-conditional context assignment (optionally with consolidation)."""
+
+    def __init__(self, k=4.0, merge=False):
+        self.k, self.merge = k, merge
+        self.ctx, self.cc, self.seen, self.next, self.arrivals, self.alias = {}, {}, {}, 0, 0, {}
+
+    @staticmethod
+    def _t2(a, b):                        # a, b: [n, s1, s2] per-class sufficient statistics
+        ma, mb = a[1] / a[0], b[1] / b[0]
+        va = np.maximum(a[2] / a[0] - ma ** 2, 0)
+        vb = np.maximum(b[2] / b[0] - mb ** 2, 0)
+        pv = (va * a[0] + vb * b[0]) / (a[0] + b[0]) + 1e-12
+        return float(np.mean((ma - mb) ** 2 / (pv * (1 / a[0] + 1 / b[0]))))
+
+    def stat(self, cc, cid):
+        shared = [c for c in cc if c in self.cc[cid]]
+        if not shared:
+            return np.inf
+        w = np.array([cc[c].n for c in shared], dtype=float)
+        t = [self._t2([cc[c].n, cc[c].mu * cc[c].n, (cc[c].var + cc[c].mu ** 2) * cc[c].n], self.cc[cid][c])
+             for c in shared]
+        return float(np.dot(w, t) / w.sum())
+
+    def _add_cc(self, cid, cc, key):
+        if key in self.seen.get(cid, set()):      # the same (vehicle, phase) data: count it once
+            return
+        self.seen.setdefault(cid, set()).add(key)
+        for c, s in cc.items():
+            st = self.cc[cid].setdefault(c, [0.0, 0.0, 0.0])
+            st[0] += s.n
+            st[1] = st[1] + s.mu * s.n
+            st[2] = st[2] + (s.var + s.mu ** 2) * s.n
+
+    def assign(self, sig, key, cc):
+        self.arrivals += 1
+        scored = [(self.stat(cc, cid), cid) for cid in self.ctx] if cc else []
+        best = min(scored) if scored else None
+        if best is None or best[0] > self.k:
+            cid = self.next
+            self.next += 1
+            self.ctx[cid] = Ctx(sig, key)
+            self.cc[cid] = {}
+        else:
+            cid = best[1]
+            self.ctx[cid].add(sig, key)
+        self._add_cc(cid, cc, key)
+        if self.merge and self.arrivals % 5 == 0:
+            self.consolidate()
+        return cid
+
+    def consolidate(self):
+        merged = True
+        while merged and len(self.ctx) > 1:
+            merged = False
+            for a, b in itertools.combinations(sorted(self.ctx), 2):
+                shared = [c for c in self.cc[a] if c in self.cc[b]]
+                if not shared:
+                    continue
+                w = np.array([min(self.cc[a][c][0], self.cc[b][c][0]) for c in shared])
+                t = np.dot(w, [self._t2(self.cc[a][c], self.cc[b][c]) for c in shared]) / w.sum()
+                if t <= self.k:
+                    keep, drop = (a, b) if self.ctx[a].n >= self.ctx[b].n else (b, a)
+                    self.ctx[keep].absorb(self.ctx.pop(drop))
+                    for c, st in self.cc.pop(drop).items():
+                        k_st = self.cc[keep].setdefault(c, [0.0, 0.0, 0.0])
+                        for i in range(3):
+                            k_st[i] = k_st[i] + st[i]
+                    self.seen.setdefault(keep, set()).update(self.seen.pop(drop, set()))
+                    self.alias[drop] = keep
+                    merged = True
+                    break
+
+    def resolve(self, cid):
+        while cid in self.alias:
+            cid = self.alias[cid]
+        return cid
+
+    def route(self, sig, atoms=None):         # unlabeled test vehicle: pooled t^2, nearest
+        if not self.ctx:
+            return None
+        return min((t2(sig, c), cid) for cid, c in self.ctx.items())[1]
 
 
 def pooled(sig, c):
@@ -275,6 +379,8 @@ RULES += [(f"C1 effect d{d:g}", (lambda d=d: Rule("effect", d)), False) for d in
 RULES += [("C2 hull k4", lambda: Rule("hull", 4.0), False)]
 RULES += [(f"C3 coverage d{d:g}", (lambda d=d: Rule("coverage", d)), True) for d in (0.1, 0.2, 0.4, 0.8)]
 RULES += [(f"C4 merge d{d:g}", (lambda d=d: Rule("merge", d)), False) for d in (0.02, 0.05, 0.1, 0.2)]
+RULES += [("C5 classcond k4", lambda: CCRule(4.0, merge=False), "cc"),
+          ("C5 classcond k4 +merge", lambda: CCRule(4.0, merge=True), "cc")]
 
 
 # ── one setting ─────────────────────────────────────────────────────────────────────────────────
@@ -295,7 +401,15 @@ def run_setting(workload, typ, split, alpha, nv, sched, feats, seed=42):
     ctx_feat = (lambda k, split_: feats[(None if typ == "class_il" else k, split_)])
 
     # signatures of every (vehicle, phase), and atoms for the coverage rule
-    sigs, atoms = {}, {}
+    sigs, atoms, ccs = {}, {}, {}
+    from core.signature import root_dataset
+    first = next(l for row in train_loaders for l in row if l is not None)
+    root = root_dataset(first.dataset)
+    if id(root) not in LABELS:
+        LABELS[id(root)] = np.asarray(root.targets if hasattr(root, "targets") else
+                                      root.labels if hasattr(root, "labels") else
+                                      [s[1] for s in root._samples])
+    labels = LABELS[id(root)]
     for v in range(nv):
         for p, k in enumerate(sched):
             if train_loaders[v][p] is None:            # no data of this phase
@@ -304,6 +418,7 @@ def run_setting(workload, typ, split, alpha, nv, sched, feats, seed=42):
             Z = ctx_feat(k, "train")[roots]
             sigs[(v, p)] = sig_from(Z)
             atoms[(v, p)] = kmeans(Z.astype(np.float64), K_SUB, derive_seed(seed, v, p))
+            ccs[(v, p)] = class_stats(Z, labels[roots])
     # balanced test vehicles: each true context's test shard, shuffled, in chunks of 200
     tests = []
     for k in range(max(sched) + 1):
@@ -329,6 +444,8 @@ def run_setting(workload, typ, split, alpha, nv, sched, feats, seed=42):
 
     rows = []
     for name, make, needs_atoms in RULES:
+        if ONLY and not name.startswith(ONLY):
+            continue
         rule = make()
         log = []                                       # (phase, true context, context)
         for p, k in enumerate(sched):
@@ -336,7 +453,7 @@ def run_setting(workload, typ, split, alpha, nv, sched, feats, seed=42):
                 for v in range(nv):
                     if (v, p) not in sigs:
                         continue
-                    a = atoms[(v, p)] if needs_atoms else None
+                    a = ccs[(v, p)] if needs_atoms == "cc" else atoms[(v, p)] if needs_atoms else None
                     log.append((p, k, rule.assign(sigs[(v, p)], (v, p), a)))
         log = [(p, k, rule.resolve(c)) for p, k, c in log]
         counts = Counter((c, k) for _, k, c in log)
@@ -357,7 +474,7 @@ def run_setting(workload, typ, split, alpha, nv, sched, feats, seed=42):
             held.setdefault(k, set()).update(cs)
         routed = []
         for k, s, at in tests:
-            c = rule.route(s, at if needs_atoms else None)
+            c = rule.route(s, at if needs_atoms is True else None)
             routed.append(c is not None and major.get(rule.resolve(c), (0, None))[1] == k)
         rows.append({
             "workload": workload, "type": typ, "split": split if split == "iid" else f"niid{alpha:g}",
@@ -374,13 +491,17 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--workloads", default="cifar10,cifar100,gtsrb,mnist,eurosat,svhn")
     ap.add_argument("--quick", action="store_true", help="niid 0.5 only, 5 vehicles, distinct schedule")
+    ap.add_argument("--only", default="", help="run only rules whose name starts with this (e.g. C5)")
+    ap.add_argument("--out", default="rows.csv")
     args = ap.parse_args()
+    global ONLY
+    ONLY = args.only
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     base = load_config()
     comp = to_plain_dict(base.context.prototype.compression)
     maker = SignatureMaker(comp)
     OUT.mkdir(parents=True, exist_ok=True)
-    out_csv = OUT / "rows.csv"
+    out_csv = OUT / args.out
     done = set()
     if out_csv.exists():
         done = {tuple(r[k] for k in ("workload", "type", "split", "vehicles", "schedule"))
@@ -411,7 +532,7 @@ def main():
                         w.writeheader()
                     w.writerows(rows)
                 best = rows[0]
-                print(f"  {key} ({time.time() - t0:.0f}s) C0: {best['contexts']} ctx, frag {best['frag']}, "
+                print(f"  {key} ({time.time() - t0:.0f}s) {best['rule']}: {best['contexts']} ctx, frag {best['frag']}, "
                       f"purity {best['purity']}, route {best['route_acc']} | D within max {best['within_max']} "
                       f"< cross min {best['cross_min']}: {best['separable']}", flush=True)
 
