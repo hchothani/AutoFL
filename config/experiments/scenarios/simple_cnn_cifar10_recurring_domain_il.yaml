@@ -1,0 +1,10 @@
+# Step 7: recurring conditions: clear -> night -> fog -> clear -> night
+model:
+  name: simple_cnn
+scenario:
+  workload: cifar10
+  type: domain_il
+  schedule: [0, 1, 2, 0, 1]
+  domains: [clear, night, fog]
+wb:
+  group: scenarios

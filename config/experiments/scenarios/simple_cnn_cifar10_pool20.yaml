@@ -1,0 +1,10 @@
+# Step 7: a pool of 20 vehicles, 5 in flight: the scheduler chooses who goes next
+model:
+  name: simple_cnn
+scenario:
+  workload: cifar10
+  num_vehicles: 20
+asynchronous:
+  max_workers: 5
+wb:
+  group: scenarios

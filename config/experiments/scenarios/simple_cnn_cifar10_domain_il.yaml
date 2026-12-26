@@ -1,0 +1,9 @@
+# Step 7: domain-incremental. All classes in every phase; each phase a new driving condition
+model:
+  name: simple_cnn
+scenario:
+  workload: cifar10
+  type: domain_il
+  domains: [clear, night, fog, rain, blur]
+wb:
+  group: scenarios

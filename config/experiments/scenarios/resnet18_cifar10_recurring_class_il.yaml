@@ -1,0 +1,9 @@
+# Step 7: recurring class groups: A -> B -> C -> A -> B
+model:
+  name: resnet18
+scenario:
+  workload: cifar10
+  type: class_il
+  schedule: [0, 1, 2, 0, 1]
+wb:
+  group: scenarios
