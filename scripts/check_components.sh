@@ -3,14 +3,16 @@
 #   tier 1: ResNet-18 CIFAR-10   class-IL | recurring domain-IL sev 3 | sev 5
 #   tier 2: ResNet-18 CIFAR-100  class-IL | recurring domain-IL sev 5
 #   length: full vs no_context, CIFAR-10 domain-IL sev 5, 1800 s, seed 0
-# Two runs at a time: results do not depend on it (simulated clock, cached cost profiles);
+# PAR runs at a time (default 2; the GPU is saturated by one, so the gain is small). Results do not depend on it (simulated clock, cached cost profiles);
 # missing cost profiles are measured first, alone. Summary: scripts/aggregate_components.py
 set -u
 cd "$(dirname "$0")/.."
 GROUP=${GROUP:-component_check}
 PAR=${PAR:-2}
 LOG=logs/$GROUP; mkdir -p $LOG
-COMMON="wb.project=autofl-hdev-test wb.group=$GROUP asynchronous.eval_every=30"
+# Evaluate at phase ends only (budget/5): the check uses final and phase-end metrics, and in the
+# simulated clock evaluations never affect training, so results are identical to eval_every=30.
+COMMON="wb.project=autofl-hdev-test wb.group=$GROUP asynchronous.eval_every=180"
 CIL="--config-path config/experiments/benchmark_24 --config-name resnet18_cifar10_5c_iid"
 DIL="--config-path config/experiments/scenarios --config-name resnet18_cifar10_recurring_domain_il"
 
@@ -26,7 +28,7 @@ for seed in 0 1 2; do for p in full no_context no_lora; do
   add "c100_dil5_${p}_s$seed|$DIL --preset $p seed=$seed scenario.severity=5 scenario.workload=cifar100"
 done; done
 for p in full no_context; do
-  add "c10_dil5_long_${p}_s0|$DIL --preset $p seed=0 scenario.severity=5 asynchronous.budget=1800"
+  add "c10_dil5_long_${p}_s0|$DIL --preset $p seed=0 scenario.severity=5 asynchronous.budget=1800 asynchronous.eval_every=360"
 done
 
 run_one() {
