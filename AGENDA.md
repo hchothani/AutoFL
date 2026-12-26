@@ -20,8 +20,10 @@ the metrics cleanup are done. Each step is outlined and approved before it is bu
 - **Step 9: Multi-seed matrix runner.** Seeds x setups x presets in one command, with aggregation.
   *Closes 13.*
 - **Step 10: Isolation study.** Every component ablated across iid/niid x datasets x models: LoRA vs
-  head + BN, base mixing rate, warm start, the rest of the presets, and the system-model
-  sensitivity (speed spread, bandwidth). *Closes 1, 4, 5, 20.*
+  head + BN, base and adapter mixing rates re-tuned under version staleness (the effective
+  FedAsync weight rose from ~0.27 to ~0.45 in step 5), warm start, the rest of the presets, and a
+  sweep of the system-model numbers (speed spread, compute_scale, bandwidth). *Closes 1, 4, 5,
+  20, 21.*
 - **Step 11: SOTA baselines.** Asynchronous and continual FL baselines under the same evaluation
   (including test-time BN re-estimation), tuned constants. *Closes 9 (baselines), 16.*
 - **Step 12: Publish-ready repository.** See item 18.
@@ -81,10 +83,12 @@ Still to decide outside a step: 2 (encoder fairness), 8 (headline metric), 15 (S
 20. **System-model parameters are assumptions** (step 5): vehicle speed spread 0.5, compute_scale 1
     (vehicles as fast as the profiling GPU), bandwidth 100/50 Mbit/s, latency 0.01 s. With them a
     ResNet-18 job is ~11 s of communication (46 MB each way) and 2-6 s of compute. Justify from a
-    cited vehicular-link / in-vehicle-hardware source or sweep them. *Step 10.*
-21. **The base mixing rate must be re-checked with version staleness**: staleness now settles at
-    about (vehicles in flight - 1), so the FedAsync weights differ from the seconds-based ones the
-    earlier results used. *With 4, step 10.*
+    cited vehicular-link / in-vehicle-hardware source or sweep them. Decided 2026-12-26: sweep
+    them in step 10. *Step 10.*
+21. **The mixing rates must be re-checked with version staleness** (kept as the default, decided
+    2026-12-26): staleness now settles at about (vehicles in flight - 1) = 4, so each upload's
+    FedAsync weight is (4+1)^-0.5 = 0.45 instead of ~0.27 with seconds; base alpha 0.1 and adapter
+    alpha 0.9 were set under the old weights. *With 4, step 10.*
 
 ## Planned housekeeping
 18. **Publish-ready repository** (*step 12*, after the experiments so nothing still in use is
