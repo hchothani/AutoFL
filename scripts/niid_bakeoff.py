@@ -294,9 +294,9 @@ def run_setting(workload, typ, split, alpha, nv, sched, feats, seed=42):
     sigs, atoms = {}, {}
     for v in range(nv):
         for p, k in enumerate(sched):
-            roots = subset_roots(train_loaders[v][p].dataset)
-            if len(roots) < 2:
+            if train_loaders[v][p] is None:            # no data of this phase
                 continue
+            roots = subset_roots(train_loaders[v][p].dataset)
             Z = ctx_feat(k, "train")[roots]
             sigs[(v, p)] = sig_from(Z)
             atoms[(v, p)] = kmeans(Z.astype(np.float64), K_SUB, derive_seed(seed, v, p))
