@@ -26,6 +26,10 @@ Rules (the RSU sees one arriving signature at a time; nearest context first)
                 class. "+merge": every 5 arrivals, two contexts sharing classes whose per-class
                 t^2 <= k merge (joins e.g. a cats-only and a dogs-only context once a vehicle with
                 both arrives). Test vehicles (unlabeled) are routed by the pooled t^2, as today.
+  C5r reweight  C5 with the context's class means mixed in the vehicle's proportions (one pooled
+                t^2), and test vehicles routed by the best mixture of each context's class means.
+  LA framework  C5r +merge through the framework's own code (ContextBank, context.label_aware):
+                must reproduce the C5r +merge rows.
 
 Per setting x rule: contexts per true context (frag), purity, cross-merged uploads (uploads in a
 context whose majority true context is another: harmful), reuse of recurring contexts, routing
@@ -36,6 +40,7 @@ Output: results/niid_bakeoff/rows.csv and summary.md
 """
 
 import argparse
+import dataclasses
 import csv
 import itertools
 import sys
@@ -415,6 +420,31 @@ class BankRule(Rule):
         return len(self.bank)
 
 
+class LabelAwareBankRule:
+    """C5r +merge through the framework's own code (ContextBank with context.label_aware and the
+    evaluator's mixture routing): must reproduce the C5r +merge rows."""
+
+    def __init__(self):
+        self.bank = ContextBank(threshold=0.35, ema=0.9, num_phases=1, rule="t2", k=4.0,
+                                label_aware=True, merge_every=5)
+
+    def assign(self, sig, key, cc):
+        return self.bank.assign_signature(dataclasses.replace(sig, classes=cc or None))[0]
+
+    def resolve(self, cid):
+        return self.bank.resolve(cid)
+
+    def route(self, sig, atoms=None):
+        from core.signature import mixture_score
+        scores = [(mixture_score(sig, st), c) for c, st in self.bank.states.items()]
+        scores = [sc for sc in scores if np.isfinite(sc[0])]
+        return min(scores)[1] if scores else None
+
+    @property
+    def n_contexts(self):
+        return len(self.bank)
+
+
 RULES = [("C0 t2 k4", lambda: BankRule(), False)]
 RULES += [(f"C1 effect d{d:g}", (lambda d=d: Rule("effect", d)), False) for d in (0.02, 0.05, 0.1, 0.2, 0.4)]
 RULES += [("C2 hull k4", lambda: Rule("hull", 4.0), False)]
@@ -423,7 +453,8 @@ RULES += [(f"C4 merge d{d:g}", (lambda d=d: Rule("merge", d)), False) for d in (
 RULES += [("C5 classcond k4", lambda: CCRule(4.0, merge=False), "cc"),
           ("C5 classcond k4 +merge", lambda: CCRule(4.0, merge=True), "cc"),
           ("C5r reweighted k4", lambda: CCRule(4.0, merge=False, reweight=True), "cc"),
-          ("C5r reweighted k4 +merge", lambda: CCRule(4.0, merge=True, reweight=True), "cc")]
+          ("C5r reweighted k4 +merge", lambda: CCRule(4.0, merge=True, reweight=True), "cc"),
+          ("LA framework", lambda: LabelAwareBankRule(), "cc")]
 
 
 # ── one setting ─────────────────────────────────────────────────────────────────────────────────

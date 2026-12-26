@@ -201,11 +201,14 @@ def build_signatures(cfg, train_loaders, test_loaders, device, comp_dict):
     """Fixed-encoder signatures of every (vehicle, phase) training set (un-augmented), the
     function that turns test-vehicle images into signatures for the evaluator, and the encoder."""
     from core.signature import ContextEncoder, SignatureMaker, clean_transform, root_dataset
+    from utils.prototypes import unpack_batch
 
     encoder = ContextEncoder(cfg.runtime.in_channels, cfg.runtime.input_size).to(device)
     maker = SignatureMaker(comp_dict, normalize=cfg.context.prototype.normalize)
     clean_tf = root_dataset(test_loaders[0].dataset).transform
     batch = cfg.eval.batch_size
+    la_cfg = cfg.context.label_aware
+    label_aware = bool(la_cfg.enabled)
     signatures = []
     t0 = time.time()
     first = next(l for row in train_loaders for l in row if l is not None)
@@ -217,8 +220,18 @@ def build_signatures(cfg, train_loaders, test_loaders, device, comp_dict):
                 if ds is None or len(ds) < 2:
                     row.append(None)
                     continue
-                feats = encoder.features(torch.utils.data.DataLoader(ds, batch_size=batch, shuffle=False), device)
-                row.append(maker(feats))
+                dl = torch.utils.data.DataLoader(ds, batch_size=batch, shuffle=False)
+                if label_aware:
+                    # per-class statistics need the vehicle's labels (they never leave the vehicle;
+                    # only per-class counts, means and variances do)
+                    feats, labels = [], []
+                    for b in dl:
+                        x, y = unpack_batch(b, device)
+                        feats.append(encoder.features([x], device))
+                        labels.append(y.cpu().numpy())
+                    row.append(maker(np.concatenate(feats), np.concatenate(labels), la_cfg.min_class_count))
+                else:
+                    row.append(maker(encoder.features(dl, device)))
             signatures.append(row)
     print(f"[Signatures] fixed-encoder signatures for {len(signatures)} vehicles x {len(signatures[0])} phases "
           f"({time.time() - t0:.1f}s, dim {len(signatures[0][0].mu) if signatures[0][0] is not None else '?'})")
@@ -271,6 +284,12 @@ def run_async_simulation(
             cfg, train_loaders, global_test_loaders, device, comp_dict)
     sig_dim = next((len(s.mu) for row in (vehicle_signatures or []) for s in row if s is not None), 0)
 
+    def class_bytes(vehicle: int, phase: int) -> int:
+        """Label-aware mode: per-class statistics uploaded with the signature (float32 count, mean
+        and variance per class)."""
+        sig = vehicle_signatures[vehicle][phase] if vehicle_signatures else None
+        return 0 if sig is None or not sig.classes else len(sig.classes) * (2 * sig_dim + 1) * 4
+
     # ── Vehicle system model (both clocks) ────────────────────────────────────
     system = build_system_model(cfg, model_fn, train_loaders, device, num_vehicles,
                                 encoder=encoder, signature_dim=sig_dim)
@@ -307,10 +326,15 @@ def run_async_simulation(
         return {"context/total": float(server.num_contexts),
                 **{f"context/{k}": v for k, v in server.upload_distance_stats().items()},
                 **{f"context/{k}": v for k, v in context_quality(counts).items()},
-                **reuse_row()}
+                **reuse_row(),
+                # label-aware consolidation: contexts merged into another so far
+                **({"context/merges": float(len(server.contexts.merge_log))}
+                   if cfg.context.label_aware.enabled else {})}
 
     def reuse_row() -> Dict[str, float]:
-        rate = reuse_rate([(r[4], r[5], r[6]) for r in upload_rows if r[6] is not None and r[6] >= 0])
+        # contexts merged later (label-aware consolidation) count as their survivor
+        rate = reuse_rate([(r[4], r[5], server.contexts.resolve(r[6])) for r in upload_rows
+                           if r[6] is not None and r[6] >= 0])
         return {} if rate is None else {"context/reuse_rate": rate}
 
     def comm_row() -> Dict[str, float]:
@@ -378,7 +402,7 @@ def run_async_simulation(
             print(f"\n{'='*50}\n[Server] SHIFTING PHASE: Transitioning to Phase {phase} at t={now:.1f}s\n{'='*50}\n")
             current["phase"] = phase
         params, ctx = server.dispatch(vehicle, vehicle_signatures[vehicle][phase] if on_arrival else None)
-        job = system.job(vehicle, phase, samples(vehicle, phase))
+        job = system.job(vehicle, phase, samples(vehicle, phase), class_bytes(vehicle, phase))
         sleeps = None if simulated else ((job.signature_s + job.down_s) / scale, job.up_s / scale,
                                          float(system.slowdown[vehicle]))
         job_counter[0] += 1

@@ -1,0 +1,6 @@
+# Option (not an ablation): label-aware context identification (step 7b). Vehicles also send
+# per-class feature statistics, which reveals which classes they hold. Fixes non-iid over-splitting
+# (a different class mix of the same context no longer opens a new one). Off in `full`.
+context:
+  label_aware:
+    enabled: true

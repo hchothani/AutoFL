@@ -435,6 +435,67 @@ no_lora and more seeds deferred to step 10):**
 
 ---
 
+## Step 7b: Non-iid over-splitting (context consolidation)
+
+**Cause.** A signature is one feature mean (+ variance). Non-iid vehicles of the same context hold
+different class mixes, so their means differ for real; with hundreds of images the t² test detects
+it and opens a new context (6-12 contexts per true context).
+
+**Bake-off** (`scripts/niid_bakeoff.py`, offline: signatures from the frozen encoder, the RSU's
+online assignment replayed). Settings: 6 datasets x class-/domain-IL (severity 3) x iid / Dirichlet
+alpha 1.0, 0.5, 0.1 x 5 / 20 vehicles x distinct / recurring schedule (192). "Good" = at most 1.5
+contexts per true context and purity >= 0.99. Label-free candidates on all six datasets; the
+label-aware C5r on CIFAR-10, CIFAR-100 and GTSRB (79 settings; the answer was clear).
+
+| Rule | Class-IL niid: contexts per true context | Class-IL purity min | Domain-IL niid: contexts per true context | Breaks iid class-IL? |
+|---|---|---|---|---|
+| C0 today (t² > 4) | 6.7-10.6 | 0.94 | 4.2-11.3 | no |
+| C1 effect-size gate (δ 0.1) | 1.5-2.8 | 0.20 | 1.0-2.9 | yes (8/24 pure) |
+| C2 hull of member signatures | = C0 (start-up: one member per context) | | | no |
+| C3 coverage (k-means parts) | 1.3-11 | 0.20 | 1.1-12 | yes |
+| C4 merge later (δ 0.1) | 1.3-2.4 | 0.20 | 1.0-2.7 | yes |
+| C5r label-aware + merge | **1.00 / 1.05 / 4.4** (α 1 / 0.5 / 0.1) | **0.99** | **1.00 / 1.00 / 1.12** | no |
+
+- **Separability diagnostic:** effect size between vehicle signatures, same true context vs
+  different. Class-IL non-iid: the largest within-context distance exceeds the smallest
+  cross-context one in 23/24 (α 1), 24/24 (α 0.5) and 24/24 (α 0.1) settings (medians 0.18-2.2 vs
+  0.03-0.04). With 2 classes per context, a 90% cat vehicle and a 90% dog vehicle differ as much as
+  two class groups do: which classes belong together is defined by time, not by appearance, so
+  **no label-free rule on these signatures can fix class-IL non-iid**. Any rule that merges more
+  starts merging true contexts and breaks iid class-IL.
+- **C5r (label-aware):** the vehicle also sends per-class means/variances. The RSU compares the
+  vehicle with the context's class means mixed in the vehicle's own proportions (the mix cancels;
+  a new condition shifts every class; new classes share nothing), merges contexts that share
+  classes and match (keeps the larger adapter), and routes unlabeled test vehicles by the best
+  mixture of each context's class means. Same k = 4, no new tuned constant. Never merged true
+  contexts (purity >= 0.99 everywhere); routing >= 0.98 everywhere; recurring contexts reused.
+  Remaining weakness: extreme non-iid class-IL (α 0.1, mostly 20 vehicles), where vehicles hold one
+  class each and share none, still splits (safely: pure, routing 1.0).
+- A first version (C5: per-class tests averaged) lost power with few images per class (CIFAR-100,
+  20 vehicles: merged two conditions) and routed test vehicles by the pooled mean (failed under
+  skew); C5r fixes both.
+
+**Decision: today's label-free rule stays the default; the label-aware mode is an option**
+(`context.label_aware.enabled`, preset `label_aware`, off in `full`).
+- Why not the default: it uploads which classes a vehicle holds and their per-class feature
+  statistics, a disclosure beyond plain federated learning (precedent: class prototypes in
+  FedProto, Tan et al. 2022; model updates leak labels anyway, e.g. iDLG, but that is not a
+  defence a reviewer accepts). The paper's main claim stays label-free context identification.
+- Why build it: it removes over-splitting where the label-free rule cannot, and lets step 10
+  measure what over-splitting actually costs. If the cost is small, the default suffices; if large,
+  the option has a measured, stated privacy trade-off.
+- Rejected: merging by time (contexts active in the same window): it would exploit the simulation's
+  sequential phases.
+- What a context is (AGENDA 26): one phase = one context is right for the simulation (a vehicle's
+  class mix is random and vehicles never return, so per-mix adapters would be per-vehicle
+  personalisation with nobody to serve); a persistent mix in reality can be a context of its own.
+
+**Also fixed in step 7b:** vehicles with no data in a phase (non-iid, small α, many vehicles)
+crashed the data loader; they now get no loader and contribute nothing (async and sync). Corruptions
+are seeded by the original image index (two vehicles no longer share a noise pattern).
+
+---
+
 ## Literature weaknesses we address (running list for the related-work and experiments sections)
 
 1. **Asynchrony measured on shared hardware.** Wall-clock async results on one GPU depend on

@@ -50,6 +50,9 @@ def generate_run_name(cfg: DictConfig) -> str:
             parts.append(f"s{val}")
         else:
             parts.append(str(val))
+    # Label-aware context identification (off by default) always shows when on
+    if OmegaConf.select(cfg, "context.label_aware.enabled"):
+        parts.append("labelaware")
     # Non-default clock (simulated is the default) always shows
     if OmegaConf.select(cfg, "mode") == "async" and OmegaConf.select(cfg, "asynchronous.clock") == "wall":
         parts.append("wall")

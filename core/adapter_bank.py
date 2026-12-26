@@ -64,6 +64,16 @@ class AdapterBank:
     def has_adapters(self) -> bool:
         return len(self.adapter_idx) > 0
 
+    def merge(self, drop: int, keep: int) -> None:
+        """Context `drop` was merged into `keep`: keep's adapter survives; if only drop has one
+        (keep still pending), drop's adapter becomes keep's."""
+        if drop in self.adapters and keep not in self.adapters:
+            self.adapters[keep] = self.adapters[drop]
+            if drop in self.adapter_strategies:
+                self.adapter_strategies[keep] = self.adapter_strategies[drop]
+        self.adapters.pop(drop, None)
+        self.adapter_strategies.pop(drop, None)
+
     def default_context(self) -> int:
         """Newest adapter (0 when there are none)."""
         return max(self.adapters.keys()) if self.adapters else 0

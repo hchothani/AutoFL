@@ -82,7 +82,10 @@ class RSUServer:
             k=cfg.context.k,
             enabled=cfg.context.enabled,
             normalize=cfg.context.prototype.normalize,
+            label_aware=cfg.context.label_aware.enabled,
+            merge_every=cfg.context.label_aware.merge_every,
         )
+        self.merges_applied = 0                    # entries of contexts.merge_log already applied
         self.on_arrival = cfg.context.signature == "pretrained"
         # legacy: server-side memory of each vehicle's last context (used for dispatch)
         self.vehicle_context: Dict[int, int] = {}
@@ -126,6 +129,7 @@ class RSUServer:
                     self.last_upload = {"context": -1}
                     return -1
                 context, dist, is_new = job
+                context = self.contexts.resolve(context)
                 self.contexts.record(context, label, dist, is_new)
                 self.warm_start.pop(context, None)
             elif fit_res.num_examples == 0:  # legacy path, vehicle had no data: no update
@@ -186,10 +190,13 @@ class RSUServer:
                 self._mark_dispatch(vehicle)
                 return self.adapters.compose(self.adapters.default_context()), None
         with self.lock:
-            ranked = self.contexts.ranked(signature)
+            ranked = self.contexts.ranked(signature, label_aware=False)   # pooled: nearest for warm start
             context, dist, is_new = self.contexts.assign_signature(signature)
             self.in_flight[vehicle] = (context, dist, is_new)
             self._mark_dispatch(vehicle)
+            self._apply_merges()
+            context = self.contexts.resolve(context)
+            ranked = [(self.contexts.resolve(c), d) for c, d in ranked]
             served = context
             if context not in self.adapters.adapters:
                 served = self.warm_start.get(context)
@@ -199,6 +206,34 @@ class RSUServer:
                     self.warm_start[context] = served
             self._log_assignment(vehicle, context, dist, is_new)
             return self.adapters.compose(served), context
+
+    def _apply_merges(self) -> None:
+        """Contexts merged by the bank (label-aware consolidation): the larger context's adapter
+        survives; in-flight jobs, warm starts and versions follow the survivor. Call under lock."""
+        for drop, keep in self.contexts.merge_log[self.merges_applied:]:
+            had_keep = keep in self.adapters.adapters
+            self.adapters.merge(drop, keep)
+            if not had_keep and keep in self.adapters.adapters:
+                self.adapter_version[keep] = self.adapter_version.get(drop, 0)
+            self.adapter_version.pop(drop, None)
+            # warm starts: a pending context served with drop's adapter is now served with keep's
+            self.warm_start.pop(drop, None)
+            self.warm_start = {c: (keep if s == drop else s) for c, s in self.warm_start.items()}
+            if keep in self.adapters.adapters:
+                self.warm_start.pop(keep, None)
+            # in-flight jobs assigned to drop will update keep; their adapter staleness counts the
+            # updates keep receives from now on
+            for v, job in self.in_flight.items():
+                if job is not None and job[0] == drop:
+                    self.in_flight[v] = (keep,) + tuple(job[1:])
+                    if v in self.dispatch_version:
+                        base_v, ad_v = self.dispatch_version[v]
+                        ad_v = dict(ad_v)
+                        ad_v[keep] = self.adapter_version.get(keep, 0)
+                        self.dispatch_version[v] = (base_v, ad_v)
+            if self.verbose:
+                print(f"  [Context Bank] Merged context {drop} into {keep} (label-aware consolidation)")
+            self.merges_applied += 1
 
     def abandon(self, vehicle: int) -> None:
         """A dispatched vehicle never uploaded (failure): forget its in-flight job."""
@@ -221,6 +256,7 @@ class RSUServer:
                 prototypes={c: p.copy() for c, p in self.contexts.prototypes.items()},
                 states={c: st.copy() for c, st in self.contexts.states.items()},
                 rule=self.contexts.rule,
+                label_aware=self.contexts.label_aware,
                 warm_start=dict(self.warm_start),
                 phase_to_context={p: set(s) for p, s in self.contexts.phase_to_context.items()},
                 assignment_counts=dict(self.contexts.assignment_counts),

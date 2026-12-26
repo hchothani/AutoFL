@@ -89,6 +89,10 @@ context:
   rule: t2               # t2: two-sample t^2 on per-dim feature mean/var, new context if > k | cosine: mean-signature cosine distance vs threshold
   k: 4.0                 # t2 threshold (same for every dataset / model)
   threshold: 0.35        # cosine only: cosine distance in (0, 2] (fixed, never fit on test data)
+  label_aware:           # optional (off): vehicles also send per-class statistics (reveals their classes)
+    enabled: false       # class-mix-corrected t2, consolidation of matching contexts, routing by class mixtures
+    min_class_count: 5   # classes with fewer images are not reported
+    merge_every: 5       # consolidation check every N arrivals (0 = never)
   prototype:
     ema: 0.9             # bank prototype <- 0.9 * old + 0.1 * incoming (then renormalised)
     normalize: true      # L2-normalise prototypes on receipt and after each EMA merge (rule=cosine only)

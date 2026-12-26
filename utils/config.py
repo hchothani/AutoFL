@@ -185,6 +185,19 @@ class PrototypeCfg:
 
 
 @dataclass
+class LabelAwareCfg:
+    # Optional label-aware context identification (step 7b; off by default). Vehicles also send
+    # per-class feature statistics (which classes they hold and how many: a disclosure beyond plain
+    # FL, like class prototypes in FedProto). The RSU compares with the class mix corrected, so a
+    # different class mix of the same context does not open a new one (non-iid over-splitting),
+    # merges contexts that share classes and match, and routes unlabeled test vehicles by mixtures
+    # of each context's class means. Needs context.signature=pretrained and rule=t2.
+    enabled: bool = False
+    min_class_count: int = 5             # classes with fewer images are not reported
+    merge_every: int = 5                 # consolidation check every N arrivals (0 = never merge)
+
+
+@dataclass
 class ContextCfg:
     # pretrained: every vehicle describes its data with a fixed, frozen ImageNet ResNet-18 context
     #   encoder on un-augmented data, and is routed to a context when it ARRIVES (stateless
@@ -203,6 +216,7 @@ class ContextCfg:
     k: float = 4.0
     threshold: Any = 0.35                # rule=cosine only: cosine distance in (0, 2] (fixed; never fit on test data)
     prototype: PrototypeCfg = field(default_factory=PrototypeCfg)
+    label_aware: LabelAwareCfg = field(default_factory=LabelAwareCfg)
 
 
 @dataclass
@@ -630,6 +644,15 @@ def validate(cfg: DictConfig) -> None:
         errors.append(f"model.init=imagenet: '{cfg.model.name}' has no ImageNet weights "
                       f"(available for {list(PRETRAINED_MODELS)})")
 
+    la = cfg.context.label_aware
+    if la.enabled and (cfg.context.signature != "pretrained" or cfg.context.rule != "t2" or not cfg.context.enabled):
+        errors.append("context.label_aware.enabled needs context.enabled=true, context.signature=pretrained "
+                      "and context.rule=t2")
+    if la.enabled and cfg.mode != "async":
+        errors.append("context.label_aware.enabled needs mode=async (the sync runner has no context "
+                      "identification yet: step 8)")
+    if la.min_class_count < 2 or la.merge_every < 0:
+        errors.append("context.label_aware: min_class_count must be >= 2 and merge_every >= 0")
     if cfg.context.rule == "t2" and cfg.context.signature != "pretrained":
         errors.append("context.rule=t2 needs context.signature=pretrained (per-dimension statistics "
                       "come from the fixed context encoder)")

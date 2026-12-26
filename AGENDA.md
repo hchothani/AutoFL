@@ -99,10 +99,15 @@ Still to decide outside a step: 2 (encoder fairness), 8 (headline metric), 15 (S
 2. **Is the separate frozen ImageNet context encoder a fair assumption?** Every vehicle runs a fixed
    public ResNet-18 to describe its data (SimpleCNN runs rely on it entirely). Questions: deployment
    realism, its compute/communication cost, privacy of uploading per-dimension feature mean/variance,
-   and whether baselines may use it too. *Discussion now.*
+   and whether baselines may use it too. The optional label-aware mode (step 7b) goes further: it
+   uploads per-class statistics, revealing which classes a vehicle holds (like FedProto's class
+   prototypes); off by default, and the paper must state the disclosure if it is used. *Discussion now.*
 3. **niid over-splitting.** No cross-phase merges, but 15-43 contexts (one per vehicle per phase for
-   CIFAR-100, 5 vehicles); routed accuracy trails oracle by up to 0.16. *Step 7b (context
-   consolidation).*
+   CIFAR-100, 5 vehicles); routed accuracy trails oracle by up to 0.16. Step 7b bake-off: no
+   label-free rule fixes it for class-IL (vehicles of one context differ more than different
+   contexts); the optional label-aware mode does (built, off by default). Remaining: measure the
+   accuracy cost of over-splitting vs the label-aware mode (step 10), and extreme non-iid
+   (alpha 0.1, 20 vehicles), where even the label-aware mode splits (safely). *Step 10.*
 4. **Base mixing rate.** 0.1 was too slow from scratch (E3); not re-checked with pretrained
    weights + BN re-estimation, where it trades plasticity against forgetting. *Step 10 sweep.*
 5. **Warm start of a pending context** (served the nearest existing adapter until its first
@@ -180,6 +185,15 @@ Still to decide outside a step: 2 (encoder fairness), 8 (headline metric), 15 (S
     - **Signatures and prototypes as arrays**, not JSON strings, between vehicle and server.
     - **Several GPUs / machines**: the matrix runner (step 9) should spread runs over free GPUs
       one per GPU, not stack them on one.
+
+26. **What is a context?** (state in the paper) A distribution of conditions and classes shared
+    by the vehicles of an area or period, not one vehicle's sample: differences future vehicles
+    will share should split, differences from which vehicle happened to arrive should not. In the
+    simulation a vehicle's class mix is random (Dirichlet), so one phase = one context. In reality
+    a persistent mix (highway: mostly cars; school: mostly pedestrians) can be a context of its
+    own. *Step 10: a persistent-skew scenario (sub-contexts with fixed class mixes, test vehicles
+    that follow them) where the method should split; the label-aware mode, which ignores the mix
+    by design, would merge them: measure the trade-off.*
 
 ## Planned housekeeping
 18. **Publish-ready repository** (*step 12*, after the experiments so nothing still in use is

@@ -178,11 +178,14 @@ class SystemModel:
             return 0.0
         return float(self.cfg.latency_s) + nbytes * 8.0 / (float(mbps) * 1e6)
 
-    def job(self, vehicle: int, phase: int, samples: int) -> Job:
+    def job(self, vehicle: int, phase: int, samples: int, extra_signature_bytes: int = 0) -> Job:
+        """extra_signature_bytes: per-job signature payload beyond mean + variance (label-aware
+        mode: per-class statistics, which depend on the classes the vehicle holds)."""
         f = float(self.slowdown[vehicle]) * float(self.cfg.compute_scale)
         p = self.profile
+        sig_bytes = self.signature_bytes + int(extra_signature_bytes)
         sig_compute = f * p.signature_s * samples if self.signature_bytes else 0.0
-        sig_up = self.transfer_s(self.signature_bytes, self.cfg.bandwidth_up_mbps)
+        sig_up = self.transfer_s(sig_bytes, self.cfg.bandwidth_up_mbps)
         recal = min(samples, self.recal_batches * self.batch_size) if self.bn_recalibration else 0
         compute = f * (p.forward_s * recal + p.train_s * samples * self.local_epochs)
         return Job(
@@ -192,7 +195,7 @@ class SystemModel:
             compute_s=compute,
             up_s=self.transfer_s(self.bytes_up, self.cfg.bandwidth_up_mbps),
             bytes_down=self.bytes_down,
-            bytes_up=self.bytes_up + self.signature_bytes,
+            bytes_up=self.bytes_up + sig_bytes,
         )
 
     def describe(self) -> Dict[str, float]:

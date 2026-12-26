@@ -65,6 +65,7 @@ class BankSnapshot:
     total_len: int
     states: Dict[int, Any] = field(default_factory=dict)      # ctx -> ContextState (signature path)
     rule: str = "cosine"
+    label_aware: bool = False                                 # context.label_aware: route by class mixtures
     warm_start: Dict[int, int] = field(default_factory=dict)  # ctx without adapter -> served adapter
     assignment_counts: Dict[Tuple[int, int], int] = field(default_factory=dict)  # (ctx, phase) -> uploads
 
@@ -338,16 +339,27 @@ class Evaluator:
 
     def _signature_routes(self, snap: BankSnapshot) -> List[List[Tuple[Any, float, float]]]:
         """Per phase, per test vehicle: (routed context, statistic, margin to the runner-up)."""
-        from core.signature import statistic
+        from core.signature import mixture_score, statistic
         routes = []
         contexts = sorted(snap.states)
+
+        def scores(sig):
+            # label-aware: the context whose class means, mixed in the best proportions, explain the
+            # unlabeled test vehicle (contexts without class statistics are not candidates; if no
+            # context has any, the rule's statistic); otherwise the rule's statistic
+            if snap.label_aware:
+                m = np.array([mixture_score(sig, snap.states[c]) for c in contexts])
+                if np.isfinite(m).any():
+                    return m
+            return np.array([statistic(snap.rule, sig, snap.states[c]) for c in contexts])
+
         for sigs in self.test_signatures:
             row = []
             for sig in sigs:
                 if sig is None or not contexts:
                     row.append((snap.default_ctx(), float("nan"), float("nan")))
                     continue
-                stats = np.array([statistic(snap.rule, sig, snap.states[c]) for c in contexts])
+                stats = scores(sig)
                 order = np.argsort(stats)
                 margin = float(stats[order[1]] - stats[order[0]]) if len(order) > 1 else float("nan")
                 row.append((contexts[int(order[0])], float(stats[order[0]]), margin))

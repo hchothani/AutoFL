@@ -12,6 +12,11 @@ Two entry points:
                           used to open a new context. Nothing here uses phase labels for decisions;
 phases are only *recorded* (phase_to_context, assignment counts) for evaluation and analysis.
 
+Label-aware mode (context.label_aware.enabled, optional; core/signature.py): with per-class
+statistics in the signature, assign_signature compares by classcond_t2 (the class mix cancels)
+instead of the pooled t2, and every merge_every arrivals two contexts sharing classes merge when
+pair_t2 <= k (the larger survives; merges() reports them so the RSU merges the adapters).
+
 Ablations:
   enabled=False    (context.enabled)            every signature / prototype goes to context 0
                                                 (the statistic is still computed, for logging only)
@@ -23,13 +28,13 @@ from typing import Dict, List, Optional, Set, Tuple
 
 import numpy as np
 
-from core.signature import ContextState, Signature, statistic
+from core.signature import ContextState, Signature, classcond_t2, pair_t2, statistic
 from utils.prototypes import cosine_distance, server_normalize
 
 
 class ContextBank:
     def __init__(self, threshold: float, ema: float, num_phases: int, rule: str = "cosine", k: float = 4.0,
-                 enabled: bool = True, normalize: bool = True):
+                 enabled: bool = True, normalize: bool = True, label_aware: bool = False, merge_every: int = 5):
         if rule not in ("cosine", "t2"):
             raise ValueError(f"Unknown context rule '{rule}'")
         self.threshold = float(threshold) if threshold is not None else float("nan")
@@ -42,6 +47,13 @@ class ContextBank:
         self.prototypes: Dict[int, np.ndarray] = {}        # legacy path (assign)
         self.states: Dict[int, ContextState] = {}          # signature path (assign_signature)
         self.next_id = 0
+        self.label_aware = bool(label_aware)
+        if self.label_aware and rule != "t2":
+            raise ValueError("context.label_aware needs context.rule=t2")
+        self.merge_every = int(merge_every)
+        self.arrivals = 0
+        self.alias: Dict[int, int] = {}                    # merged-away context -> survivor
+        self.merge_log: List[Tuple[int, int]] = []         # (dropped, kept), in order
         # Bookkeeping only (never used to make routing decisions):
         self.phase_to_context: Dict[int, Set[int]] = {p: set() for p in range(num_phases)}
         self.assignment_counts: Dict[Tuple[int, int], int] = {}   # (context, phase) -> uploads
@@ -49,30 +61,84 @@ class ContextBank:
         self.upload_log: List[Tuple[int, int, Optional[float], bool]] = []
 
     def __len__(self) -> int:
-        return self.next_id
+        """Contexts currently held (opened minus merged away)."""
+        return self.next_id - len(self.alias)
+
+    def resolve(self, ctx: int) -> int:
+        """The context a (possibly merged-away) id now belongs to."""
+        while ctx in self.alias:
+            ctx = self.alias[ctx]
+        return ctx
 
     # ── signature path (fixed encoder, decided on arrival) ────────────────────
 
     def is_novel(self, stat: float) -> bool:
         return stat > self.k if self.rule == "t2" else stat >= self.threshold
 
-    def ranked(self, sig: Signature) -> List[Tuple[int, float]]:
-        """[(context, statistic)] nearest first."""
-        scores = [(c, statistic(self.rule, sig, st)) for c, st in self.states.items()]
+    def ranked(self, sig: Signature, label_aware: Optional[bool] = None) -> List[Tuple[int, float]]:
+        """[(context, statistic)] nearest first (label-aware statistic when the mode is on and the
+        signature carries class statistics, unless label_aware=False)."""
+        use_classes = self.label_aware if label_aware is None else label_aware
+        if use_classes and sig.classes:
+            scores = [(c, classcond_t2(sig, st)) for c, st in self.states.items()]
+        else:
+            scores = [(c, statistic(self.rule, sig, st)) for c, st in self.states.items()]
         return sorted(scores, key=lambda cs: cs[1])
 
     def assign_signature(self, sig: Signature) -> Tuple[int, Optional[float], bool]:
         """Returns (context, statistic to the nearest context or None, is_new)."""
         ranked = self.ranked(sig)
         if not ranked:
-            return self._open_state(sig), None, True
+            out = self._open_state(sig), None, True
+            self._after_arrival()
+            return out
         ctx, stat = ranked[0]
         if not self.enabled:
             ctx, stat = 0, dict(ranked)[0]
         elif self.is_novel(stat):
-            return self._open_state(sig), stat, True
+            out = self._open_state(sig), (stat if np.isfinite(stat) else None), True
+            self._after_arrival()
+            return out
         self.states[ctx].merge(sig, self.ema, self.normalize)
+        self.states[ctx].add_classes(sig)
+        self._after_arrival()
         return ctx, stat, False
+
+    def _after_arrival(self) -> None:
+        self.arrivals += 1
+        if self.label_aware and self.enabled and self.merge_every > 0 and self.arrivals % self.merge_every == 0:
+            self.consolidate()
+
+    def consolidate(self) -> List[Tuple[int, int]]:
+        """Merges every pair of contexts that share classes and pass pair_t2 <= k, repeatedly; the
+        context with more samples survives. Returns the (dropped, kept) pairs of this call."""
+        done = []
+        while True:
+            ids = sorted(self.states)
+            pair = None
+            for i, a in enumerate(ids):
+                for b in ids[i + 1:]:
+                    if pair_t2(self.states[a], self.states[b]) <= self.k:
+                        pair = (a, b)
+                        break
+                if pair:
+                    break
+            if pair is None:
+                return done
+            a, b = pair
+            keep, drop = (a, b) if self.states[a].n >= self.states[b].n else (b, a)
+            self.states[keep].absorb(self.states.pop(drop))
+            self.alias[drop] = keep
+            self.merge_log.append((drop, keep))
+            # bookkeeping follows the merge (scoring only)
+            for p, ctxs in self.phase_to_context.items():
+                if drop in ctxs:
+                    ctxs.discard(drop)
+                    ctxs.add(keep)
+            for (c, p) in [k for k in self.assignment_counts if k[0] == drop]:
+                n = self.assignment_counts.pop((c, p))
+                self.assignment_counts[(keep, p)] = self.assignment_counts.get((keep, p), 0) + n
+            done.append((drop, keep))
 
     def _open_state(self, sig: Signature) -> int:
         ctx = self.next_id
@@ -113,6 +179,7 @@ class ContextBank:
 
     def record(self, context: int, phase: int, distance: Optional[float] = None, is_new: bool = False) -> None:
         """Logs which training phase an upload assigned to `context` came from (bookkeeping only)."""
+        context = self.resolve(context)
         self.phase_to_context.setdefault(phase, set()).add(context)
         self.assignment_counts[(context, phase)] = self.assignment_counts.get((context, phase), 0) + 1
         self.upload_log.append((context, phase, distance, is_new))
