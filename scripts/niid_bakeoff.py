@@ -310,6 +310,19 @@ def run_setting(workload, typ, split, alpha, nv, sched, feats, seed=42):
             Zc = Zt[order[i:i + 200]].astype(np.float64)
             tests.append((k, sig_from(Zc), kmeans(Zc, K_SUB, i)))
 
+    # separability: effect size between vehicle signatures, same true context vs different
+    keys = sorted(sigs)
+    within, cross = [], []
+    for a, b in itertools.combinations(keys, 2):
+        sa, sb = sigs[a], sigs[b]
+        if a[0] == b[0] and sched[a[1]] == sched[b[1]]:
+            continue                                   # the same vehicle's recurring data
+        d = float(np.mean((sa.mu - sb.mu) ** 2 / ((sa.var + sb.var) / 2 + 1e-12)))
+        (within if sched[a[1]] == sched[b[1]] else cross).append(d)
+    pair = {"within_max": max(within) if within else 0.0, "within_p95": np.percentile(within, 95) if within else 0.0,
+            "cross_min": min(cross), "cross_p5": np.percentile(cross, 5)}
+    pair["separable"] = pair["within_max"] < pair["cross_min"]
+
     rows = []
     for name, make, needs_atoms in RULES:
         rule = make()
@@ -348,6 +361,7 @@ def run_setting(workload, typ, split, alpha, nv, sched, feats, seed=42):
             "contexts": len(contexts), "true_contexts": len(set(sched)), "frag": round(float(frag), 3),
             "purity": round(1 - cross / len(log), 4), "cross_uploads": cross,
             "reuse": round(hit / tot, 3) if tot else "", "route_acc": round(float(np.mean(routed)), 4),
+            **{k: (round(float(v), 4) if not isinstance(v, (bool, np.bool_)) else bool(v)) for k, v in pair.items()},
         })
     return rows
 
@@ -394,7 +408,8 @@ def main():
                     w.writerows(rows)
                 best = rows[0]
                 print(f"  {key} ({time.time() - t0:.0f}s) C0: {best['contexts']} ctx, frag {best['frag']}, "
-                      f"purity {best['purity']}, route {best['route_acc']}", flush=True)
+                      f"purity {best['purity']}, route {best['route_acc']} | D within max {best['within_max']} "
+                      f"< cross min {best['cross_min']}: {best['separable']}", flush=True)
 
 
 if __name__ == "__main__":
