@@ -1,9 +1,36 @@
-# AutoFL: open questions (running agenda)
+# AutoFL: running agenda
 
-Unresolved decisions and known weaknesses, kept up to date as we work through the roadmap.
-Each item says where it is resolved. Close an item by moving it to "Resolved" with the outcome.
+The steps still to complete, and the open questions and known weaknesses to address along the way.
+Kept up to date as we work. Each open item says which step resolves it. When a step or item is
+finished, move it to "Done" / "Resolved" with the outcome.
 
-## Open
+## Roadmap: steps yet to complete
+Steps 1-4 (housekeeping, fair evaluation, context detection, ablation flags + presets) and the
+metrics cleanup are done. Each step is outlined and approved before it is built.
+
+- **Step 5: Simulated clock and update budget.** Make runs independent of wall-clock time and GPU
+  sharing: simulated time per vehicle, a fixed budget of uploads instead of seconds, staleness
+  measured in model versions, signature cost charged. *Closes 10, 11.*
+- **Step 6: Metrics.** Accuracy matrix at phase ends (replaces provisional BWT), forgetting,
+  communication cost, context-quality metrics (purity, strict routing hit), threshold calibration
+  without test data. *Closes 7, 11, 12, 19.*
+- **Step 7: Scenarios.** Domain-incremental and recurring contexts, seeded class order, vehicle
+  pools larger than the worker count. *Closes 6, 14.*
+- **Step 7b: Context consolidation.** Merge contexts that belong together (niid over-splitting);
+  absorbs the earlier merge step. *Closes 3.*
+- **Step 8: Sync runner.** Full method in the sync runner and evaluation parity (test-time BN
+  re-estimation). *Closes 9 (sync part), 17.*
+- **Step 9: Multi-seed matrix runner.** Seeds x setups x presets in one command, with aggregation.
+  *Closes 13.*
+- **Step 10: Isolation study.** Every component ablated across iid/niid x datasets x models: LoRA vs
+  head + BN, base mixing rate, warm start, and the rest of the presets. *Closes 1, 4, 5.*
+- **Step 11: SOTA baselines.** Asynchronous and continual FL baselines under the same evaluation
+  (including test-time BN re-estimation), tuned constants. *Closes 9 (baselines), 16.*
+- **Step 12: Publish-ready repository.** See item 18.
+
+Still to decide outside a step: 2 (encoder fairness), 8 (headline metric), 15 (SimpleCNN).
+
+## Open questions
 
 ### Method (affects the paper's story)
 1. **Does LoRA add value beyond a per-context head + BN?** Preset smoke (ResNet-18 CIFAR-10 iid,
@@ -27,7 +54,7 @@ Each item says where it is resolved. Close an item by moving it to "Resolved" wi
 ### Evaluation and fairness
 7. **BWT is unreliable** when eval_interval is about one phase long (reference = best accuracy
    while the phase was current). Replace with an accuracy matrix at phase ends. *Step 6.*
-8. **Headline metric**: routed (prototype, deployment-faithful) is primary; oracle needs phase
+8. **Headline metric**: routed (signature routing, deployment-faithful) is primary; oracle needs phase
    labels and is only an upper bound. Confirm for the paper.
 9. **Test-time BN re-estimation** on each 200-sample test chunk is applied to our method; baselines
    must get exactly the same treatment. The sync runner's central evaluation does not do it yet.
@@ -57,9 +84,19 @@ Each item says where it is resolved. Close an item by moving it to "Resolved" wi
     (README with setup and quick start, architecture of the method, configuration and preset
     reference, metrics (METRICS.md), how to reproduce every table and figure).
 
+19. **`routing/hit_rate` is misleading when contexts mix phases.** A hit means "routed to a context
+    the phase was trained into", so a catch-all context that received uploads from every phase
+    makes every route a hit. Seen in `trained_signature` (metrics_check2): hit rate 1.0, all 50
+    test vehicles routed to context 0, routed accuracy 0.16 vs oracle 0.48. Add context purity
+    (share of a context's uploads from its dominant phase) and a strict hit (routed to the context
+    holding most of that phase's uploads). *Step 6.*
+
 ## Resolved
 - ResNet did not learn: averaged BN statistics + slow base. Fixed by BN re-estimation on arrival +
   ImageNet initialisation (d474553).
 - Context detection from trained-model signatures fails: replaced by a fixed encoder + t^2 rule,
   k = 4 for every setup (834f351); iid exact on all 12 setups.
 - Placement of niid merging: step 7b (agreed 2026-12-23).
+- Metrics cleanup: one namespace for both runners, `prototype` mode renamed `routed`, run files
+  documented in METRICS.md (04dd109). Values identical to before; verified end to end on GPU
+  (W&B group `metrics_check2`, 2026-12-26).
