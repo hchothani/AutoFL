@@ -29,6 +29,7 @@ BENCH = sorted((REPO / "config" / "experiments" / "benchmark_24").glob("*.yaml")
 EXPECTED_PRESETS = {
     "full", "no_context", "no_lora", "fedasync", "no_bn_recal", "scratch", "trained_signature",
     "cosine_rule", "no_prototype_norm", "no_compression", "random_scheduler", "lora_product", "sync_fedavg",
+    "label_aware",   # an option, not an ablation (step 7b)
 }
 
 # preset -> {key: value it must produce}
@@ -45,6 +46,7 @@ PRESET_EFFECTS = {
     "random_scheduler": {"scheduler.strategy": "random"},
     "lora_product": {"adapters.lora.aggregation": "product"},
     "sync_fedavg": {"mode": "sync", "context.enabled": False, "adapters.enabled": False},
+    "label_aware": {"context.label_aware.enabled": True},
 }
 
 
