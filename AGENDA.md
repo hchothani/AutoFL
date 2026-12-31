@@ -6,13 +6,10 @@ Each open item says which step resolves it. When a step or item is finished, mov
 "Resolved" with the outcome.
 
 ## Roadmap: steps yet to complete
-Steps 1-7 (housekeeping, fair evaluation, context detection, ablation flags + presets, clock,
-metrics, scenarios) and the metrics cleanup are done. Each step is outlined and approved before it is built.
+Steps 1-8 (housekeeping, fair evaluation, context detection, ablation flags + presets, clock,
+metrics, scenarios, the optional label-aware mode (7b), sync mode of the full method) and the
+metrics cleanup are done. Each step is outlined and approved before it is built.
 
-- **Step 7b: Context consolidation.** Merge contexts that belong together (niid over-splitting);
-  absorbs the earlier merge step. *Closes 3.*
-- **Step 8: Sync runner.** Full method in the sync runner and evaluation parity (test-time BN
-  re-estimation). *Closes 9 (sync part), 17.*
 - **Step 8b: Speed.** Make runs fast enough for the step 9/10 matrices (hundreds of runs), with
   identical results: profile first, then the items in 25, each checked against the current code
   on the same seed. *Closes 25.*
@@ -120,8 +117,8 @@ Still to decide outside a step: 2 (encoder fairness), 8 (headline metric), 15 (S
 8. **Headline metric**: routed (signature routing, deployment-faithful) is primary; oracle needs phase
    labels and is only an upper bound. Confirm for the paper.
 9. **Test-time BN re-estimation** on each 200-sample test chunk is applied to our method; baselines
-   must get exactly the same treatment. The sync runner's central evaluation does not do it yet.
-   *Step 8 (sync), step 11 (baselines).*
+   must get exactly the same treatment. Sync: done in step 8 (shared evaluator). *Step 11
+   (baselines).*
 10. *(resolved in step 5, see Resolved)*
 11. *(resolved in step 5, see Resolved)*
 12. *(resolved in step 6, see Resolved)*
@@ -134,7 +131,6 @@ Still to decide outside a step: 2 (encoder fairness), 8 (headline metric), 15 (S
 16. **Preset constants that are choices**: `fedasync` base.mixing_alpha 0.6 (believed to be the
     FedAsync paper's setting, unverified; tune in step 11); `cosine_rule` threshold 0.35 (the old
     auto value).
-17. **Sync runner** is plain FedAvg with legacy logged-only contexts. *Step 8.*
 20. **System-model parameters are assumptions** (step 5): vehicle speed spread 0.5, compute_scale 1
     (vehicles as fast as the profiling GPU), bandwidth 100/50 Mbit/s, latency 0.01 s. With them a
     ResNet-18 job is ~11 s of communication (46 MB each way) and 2-6 s of compute. Justify from a
@@ -196,11 +192,23 @@ Still to decide outside a step: 2 (encoder fairness), 8 (headline metric), 15 (S
     own. *Step 10: a persistent-skew scenario (sub-contexts with fixed class mixes, test vehicles
     that follow them) where the method should split; the label-aware mode, which ignores the mix
     by design, would merge them: measure the trade-off.*
-27. **Jobs with no data are counted as uploads.** A vehicle with no images in its phase (extreme
+27. *(resolved, 8e8c05b, see Resolved)* **Jobs with no data were counted as uploads.** A vehicle with no images in its phase (extreme
     non-iid, e.g. 27 of 122 jobs at 20 vehicles α 0.1) still adds to `train/uploads`, is charged a
     full model download and upload in `comm/*`, and logs a `context = -1` row, though it updates
     nothing. Proposal: such a vehicle sends only an "empty" signature (no model download or
     upload); count it as `train/empty_jobs`, not as an upload. *Before step 10 (changes metrics).*
+28. **Sync beats async on ResNet-18** (step 8, one seed, 5 vehicles, 300 s): class-IL 0.959 vs
+    0.909, domain-IL sev 5 0.781 vs 0.675; async wins with SimpleCNN (0.747 vs 0.688) and at 20
+    vehicles α 0.1 (0.501 vs 0.438). Likely the async mixing rates (base 0.1 x staleness discount:
+    the base barely moves when uploads are few and large) rather than asynchrony itself, and a
+    setting with little straggling (speed spread 0.5, 5 vehicles: 70 vs 88 uploads). The paper's
+    async claim needs: async with re-tuned mixing rates vs sync at equal time, across speed spread
+    and pool size. *Decide: diagnostic before step 8b, or in step 10 (4, 21).*
+29. **The oracle ensemble is not an upper bound under impure contexts.** It averages every context
+    a phase's uploads went to with equal weight: at 20 vehicles α 0.1 (label-aware) one stray
+    phase-2 upload in context 1 sank phase 2's oracle to 0.016 while routing scored ~0.5 (oracle
+    0.38 vs routed 0.56). Options: weight by upload count, or the dominant context only. *Decide
+    before step 10.*
 
 ## Planned housekeeping
 18. **Publish-ready repository** (*step 12*, after the experiments so nothing still in use is
@@ -225,6 +233,9 @@ Still to decide outside a step: 2 (encoder fairness), 8 (headline metric), 15 (S
 - Context detection from trained-model signatures fails: replaced by a fixed encoder + t^2 rule,
   k = 4 for every setup (834f351); iid exact on all 12 setups.
 - Placement of niid merging: step 7b (agreed 2026-12-23).
+- 17 (step 8): sync mode runs the full method on the shared runner (FedAvg rounds, per-context
+  adapters, same routing, evaluation, clock and capacity as async); async verified unchanged.
+- 27 (8e8c05b): jobs of vehicles with no data are `train/empty_jobs`, not uploads, and move no model.
 - Metrics cleanup: one namespace for both runners, `prototype` mode renamed `routed`, run files
   documented in METRICS.md (04dd109). Values identical to before; verified end to end on GPU
   (W&B group `metrics_check2`, 2026-12-26).

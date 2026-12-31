@@ -530,6 +530,79 @@ are seeded by the original image index (two vehicles no longer share a noise pat
 - Seen while auditing: a vehicle with no data in its phase still counts as a job (`train/uploads`,
   a full model download and upload in `comm/*`, a `context = -1` row in the upload log) but
   updates nothing and bumps no version. 27 of 122 jobs at 20 vehicles α 0.1; none elsewhere. AGENDA 27.
+- **Fixed (8e8c05b):** such a vehicle now sends a 4-byte "no data" report only (no model download,
+  training or upload) and is counted in `train/empty_jobs`, not `train/uploads`. At 20 vehicles
+  α 0.1 the freed time goes to vehicles with data: 120 real uploads (was 95) + 46 empty jobs.
+  Runs without empty vehicles are unchanged (step 7 repeat: 43/43 upload rows identical).
+- **Fallback kept (decided 2026-12-31):** in the label-aware mode, a vehicle with no class of >= 5
+  images joins the nearest context by the pooled label-free statistic.
+
+---
+
+## Step 8: synchronous mode of the full method
+
+**Problem.** `mode=sync` was Flower FedAvg on the whole model: contexts logged but unused, central
+evaluation without test-time BN re-estimation, length in rounds. Comparing it with async compared
+two methods and two evaluations at once.
+
+**Decision: one runner, two schedules** (`runners/simulation.py`; Flower's loop retired to
+`legacy/runners/flower_sync_runner.py`). Sync rounds use the same Ray workers, signatures, routing
+on arrival, local training, system model, evaluator and metrics as async. A round:
+1. selects `synchronous.vehicles_per_round` vehicles (default `asynchronous.max_workers`: the RSU
+   serves as many vehicles at once in both modes);
+2. routes each on arrival and sends all of them the same model version;
+3. lasts as long as its slowest job on the simulated clock (a round that cannot finish within the
+   budget is not started);
+4. averages its uploads (`RSUServer.aggregate_round`): the shared base = sample-weighted mean of all
+   participants (FedAvg); each context's adapter = weighted mean of the participants routed to it
+   (a new context starts from that mean); contexts without participants keep theirs. Staleness is 0.
+- **Why our own loop, not Flower's:** identical training, routing and evaluation is the point of
+  the comparison; Flower stays as the message types, as in async.
+- **Why simulated seconds, not rounds:** both modes are compared at equal simulated time (the
+  paper's x-axis); `synchronous.num_rounds` is rejected with a pointer.
+- **Why no mixing rate in sync:** that is FedAvg as published; a server learning rate is a step 10
+  question.
+- **Why the same capacity:** with all 20 vehicles per round (Flower's default), the first 20-vehicle
+  run moved 2.2x the uploads and bytes of async; with `vehicles_per_round = max_workers` the
+  modes differ only in schedule and aggregation.
+- Presets: `sync` (the full method in rounds; combines: `sync,label_aware`, `sync,no_context`),
+  `sync_fedavg` (one model, no contexts, no adapters). Sync needs the simulated clock.
+- Also fixed: LoRA product mixing crashed on layers narrower than r (e.g. a head with fewer classes
+  than r, as in the step 10 rank sweep); the existing components are kept and padded with zeros
+  (identical output where it worked before).
+
+**Verification.**
+- Tests: 551 pass, including 8 new (`tests/test_sync.py`: per-context round means, unweighted
+  rounds, empty vehicles, plain FedAvg without adapters, LoRA product means, config and presets).
+- Async unchanged (same seed, before vs after step 8, three settings): upload logs 43/43, 120/120,
+  120/120 rows identical; routing tables 50/50; assignments identical; accuracy within GPU
+  nondeterminism (|Δ| <= 0.0044 pooled; two runs of identical logic differed by 0.0015).
+- Metric audit with sync checks (staleness 0; each round ends exactly at its longest job; no vehicle
+  twice in a round; nothing past the budget): 0 failures on all step 8 runs.
+
+**Results** (seed 42, iid, 5 vehicles, recurring schedule [0,1,2,0,1], 300 simulated s; W&B group
+`step8_sync`):
+
+| Setting | async `full` | sync `full` | sync FedAvg |
+|---|---|---|---|
+| ResNet-18 CIFAR-10 class-IL | 0.909 (88 uploads) | **0.959** (70) | 0.277 (85; forgetting 0.98) |
+| ResNet-18 CIFAR-10 domain-IL sev 5 | 0.675 (87) | **0.781** (70) | 0.743 (85) |
+| SimpleCNN CIFAR-10 class-IL | **0.747** (842) | 0.688 (440) | 0.198 (255) |
+| ResNet-18 class-IL, α 0.5, label-aware | 0.824 (step 7b, 91) | **0.951** (65) | |
+| ResNet-18 class-IL, 20 vehicles, α 0.1, distinct phases | **0.501** (120 + 46 empty) | 0.438 (80 + 20 empty) | |
+
+- Contexts and routing are perfect in every 5-vehicle sync run (3 contexts, purity 1.0, strict
+  hit 1.0): routing on arrival works identically in rounds. At 20 vehicles α 0.1 sync over-splits
+  like async (14 contexts, purity 0.93).
+- The per-context adapters are what prevents forgetting in both modes: sync FedAvg forgets class-IL
+  almost completely (0.28 vs 0.96).
+- **Sync beats async on ResNet-18 by 5-11 points.** With 5 vehicles and speed spread 0.5, sync waits
+  little for stragglers (70 vs 88 uploads), and a round replaces the base with the mean of 5 uploads,
+  while async mixes each upload into the base at 0.1 x (s+1)^-0.5 x n/N: the base barely moves in
+  300 s. With many short jobs (SimpleCNN: 842 uploads) or many heterogeneous vehicles (20 vehicles,
+  α 0.1: 120 vs 80 uploads) async wins. This measures the async mixing
+  rates as much as asynchrony (AGENDA 4, 21) and must be resolved before the paper's async claim:
+  AGENDA 28.
 
 ---
 
