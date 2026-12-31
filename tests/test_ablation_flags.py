@@ -30,6 +30,7 @@ EXPECTED_PRESETS = {
     "full", "no_context", "no_lora", "fedasync", "no_bn_recal", "scratch", "trained_signature",
     "cosine_rule", "no_prototype_norm", "no_compression", "random_scheduler", "lora_product", "sync_fedavg",
     "label_aware",   # an option, not an ablation (step 7b)
+    "sync",          # the full method in synchronous rounds (step 8)
 }
 
 # preset -> {key: value it must produce}
@@ -47,6 +48,7 @@ PRESET_EFFECTS = {
     "lora_product": {"adapters.lora.aggregation": "product"},
     "sync_fedavg": {"mode": "sync", "context.enabled": False, "adapters.enabled": False},
     "label_aware": {"context.label_aware.enabled": True},
+    "sync": {"mode": "sync", "context.enabled": True, "adapters.enabled": True},
 }
 
 

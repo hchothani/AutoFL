@@ -101,8 +101,8 @@ class AsynchronousCfg:
     # wall:      real time; arrivals in the order Ray jobs finish. Network time and vehicle
     #            slowdown are slept, so both clocks use the same system model.
     clock: str = "simulated"
-    budget: float = 900.0                # seconds of training on the clock, split evenly across phases
-    eval_every: float = 10.0             # seconds (same clock) between evaluations
+    budget: float = 900.0                # seconds of training on the clock, split evenly across phases (both modes)
+    eval_every: float = 10.0             # seconds (same clock) between evaluations (both modes)
     staleness: str = "versions"          # versions: updates since dispatch | seconds: time since dispatch
     max_workers: Optional[int] = 5       # vehicles in flight = Ray workers (null = from CPU count)
 
@@ -121,7 +121,8 @@ class SystemCfg:
 
 @dataclass
 class SynchronousCfg:
-    num_rounds: int = 10
+    # Rounds run on the simulated clock for asynchronous.budget seconds (each round as long as its
+    # slowest vehicle's job), so sync and async are compared at equal simulated time.
     fraction_fit: float = 1.0
     min_fit: Optional[int] = None        # null = scenario.num_vehicles
 
@@ -306,7 +307,8 @@ LEGACY_KEYS: Dict[str, str] = {
     "asynchronous.eval_interval": "asynchronous.eval_every",
     "client.falloff": _REMOVED,
     "server.num_clients": "scenario.num_vehicles",
-    "server.num_rounds": "synchronous.num_rounds",
+    "server.num_rounds": "removed: a sync run lasts asynchronous.budget simulated seconds, each round as long as its slowest vehicle",
+    "synchronous.num_rounds": "removed: a sync run lasts asynchronous.budget simulated seconds, each round as long as its slowest vehicle",
     "server.fraction_fit": "synchronous.fraction_fit",
     "server.min_fit": "synchronous.min_fit (null = scenario.num_vehicles)",
     "server.fraction_eval": _REMOVED,
@@ -580,7 +582,6 @@ def validate(cfg: DictConfig) -> None:
         "system.bandwidth_down_mbps": cfg.system.bandwidth_down_mbps,
         "system.bandwidth_up_mbps": cfg.system.bandwidth_up_mbps,
         "system.profile_batches": cfg.system.profile_batches,
-        "synchronous.num_rounds": cfg.synchronous.num_rounds,
         "eval.vehicle_size": cfg.eval.vehicle_size,
         "eval.batch_size": cfg.eval.batch_size,
         "scenario.alpha": cfg.scenario.alpha,
@@ -629,6 +630,8 @@ def validate(cfg: DictConfig) -> None:
         errors.append("synchronous.min_fit must be in [1, scenario.num_vehicles] (or null)")
     if cfg.asynchronous.max_workers is not None and cfg.asynchronous.max_workers < 1:
         errors.append("asynchronous.max_workers must be >= 1 (or null)")
+    if cfg.mode == "sync" and cfg.asynchronous.clock != "simulated":
+        errors.append("mode=sync runs on the simulated clock only (asynchronous.clock=simulated)")
     if cfg.resources.num_gpus < 0 or cfg.resources.num_cpus <= 0:
         errors.append("resources.num_cpus must be > 0 and resources.num_gpus >= 0")
 
@@ -648,9 +651,6 @@ def validate(cfg: DictConfig) -> None:
     if la.enabled and (cfg.context.signature != "pretrained" or cfg.context.rule != "t2" or not cfg.context.enabled):
         errors.append("context.label_aware.enabled needs context.enabled=true, context.signature=pretrained "
                       "and context.rule=t2")
-    if la.enabled and cfg.mode != "async":
-        errors.append("context.label_aware.enabled needs mode=async (the sync runner has no context "
-                      "identification yet: step 8)")
     if la.min_class_count < 2 or la.merge_every < 0:
         errors.append("context.label_aware: min_class_count must be >= 2 and merge_every >= 0")
     if cfg.context.rule == "t2" and cfg.context.signature != "pretrained":

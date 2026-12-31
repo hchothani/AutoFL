@@ -1,9 +1,18 @@
 """
-async_runner.py  —  Asynchronous orchestration of the AutoFL method
-====================================================================
+simulation.py  —  Orchestration of the AutoFL method, asynchronous or synchronous
+=================================================================================
 Orchestration only: Ray worker pool, clock (simulated discrete-event or wall), phase schedule,
 dispatch loop, evaluation cadence and logging. Everything the RSU *decides* lives in core/ (RSUServer and its parts);
 local vehicle training lives in core/training.py.
+
+mode=async  every vehicle's upload is mixed in when it arrives (FedAsync), and its worker takes
+            the next vehicle at once.
+mode=sync   rounds: a set of vehicles is dispatched with the same model, the round lasts as long
+            as its slowest job, and the round's uploads are averaged together (FedAvg; per context
+            for the adapters). Simulated clock only.
+Both modes share everything else: signatures and routing on arrival, local training, the system
+model, the evaluator (routed / oracle / global with test-time BN re-estimation) and every metric,
+so a comparison of the two isolates the schedule and the aggregation.
 """
 
 import collections
@@ -246,7 +255,7 @@ UPLOAD_COLUMNS = ["upload", "sim_time", "wall_time", "vehicle", "phase", "true_c
                   "staleness_base", "staleness_adapter", "job_s"]
 
 
-def run_async_simulation(
+def run_simulation(
     cfg,
     model_fn,
     train_loaders,
@@ -262,7 +271,8 @@ def run_async_simulation(
     n_true = max(schedule) + 1
     comp_dict = to_plain_dict(cfg.context.prototype.compression)
     acfg = cfg.asynchronous
-    simulated = acfg.clock == "simulated"
+    sync = cfg.mode == "sync"
+    simulated = acfg.clock == "simulated"   # sync: always (validated)
 
     phase_total_samples = [
         sum(len(loaders[p].dataset) for loaders in train_loaders if loaders[p] is not None)
@@ -505,7 +515,7 @@ def run_async_simulation(
 
     # ── Initial dispatch ──────────────────────────────────────────────────────
     wall["start"] = time.time()
-    for worker in workers:
+    for worker in ([] if sync else workers):
         if not scheduler.has_available():
             break
         vehicle = scheduler.next()
@@ -531,7 +541,66 @@ def run_async_simulation(
             t, phase_end = eval_plan.pop(0)
             log_eval(t, phase_end)
 
-    if simulated:
+    num_select = min(num_vehicles, max(int(num_vehicles * cfg.synchronous.fraction_fit),
+                                       cfg.synchronous.min_fit or num_vehicles))
+    round_counter = [0]
+
+    def sync_round(now: float) -> Optional[float]:
+        """One synchronous round dispatched at clock time `now`. Returns its end time, or None if
+        it would end after the budget (then it is not started)."""
+        phase = phase_at(now)
+        vehicles = [scheduler.next() for _ in range(min(num_select, len(scheduler.available)))]
+        jobs = [system.job(v, phase, samples(v, phase), class_bytes(v, phase)) for v in vehicles]
+        end = now + max(j.total_s for j in jobs)
+        if end > budget + 1e-9:
+            for v in vehicles:
+                scheduler.release(v)
+            return None
+        if phase > current["phase"]:
+            print(f"\n{'='*50}\n[Server] SHIFTING PHASE: Transitioning to Phase {phase} at t={now:.1f}s\n{'='*50}\n")
+            current["phase"] = phase
+        round_counter[0] += 1
+        print(f"[Round {round_counter[0]}] t={now:.1f}s -> {end:.1f}s | phase {phase} | vehicles {vehicles}")
+        tasks = []
+        for i, (v, job) in enumerate(zip(vehicles, jobs)):
+            params, ctx = server.dispatch(v, vehicle_signatures[v][phase] if on_arrival else None)
+            job_counter[0] += 1
+            tasks.append(workers[i % len(workers)].fit.remote(
+                v, params, phase, context=ctx, job_seed=derive_seed(cfg.seed, 5000, job_counter[0])))
+            stats["bytes_down"] += job.bytes_down
+        run_due(end)                      # evaluations before the round ends see the state before it
+        results = ray.get(tasks)
+        records = server.aggregate_round([(v, fr, ph, schedule[ph]) for v, fr, ph in results])
+        for (v, fit_res, ph), job, up in zip(results, jobs, records):
+            stats["bytes_up"] += job.bytes_up
+            scheduler.release(v, fit_res.num_examples, fit_res.metrics.get("loss", 1.0))
+            if up.get("empty"):
+                continue
+            if "loss" in fit_res.metrics:
+                window["loss"].append(float(fit_res.metrics["loss"]))
+            for part in ("base", "adapter"):
+                window[f"st_{part}"].append(up[f"staleness_{part}"])
+                all_staleness[part].append(up[f"staleness_{part}"])
+            upload_rows.append([len(upload_rows) + 1, round(end, 6), round(wall_elapsed(), 3), v, ph,
+                                schedule[ph], up["context"], up["stat"], int(up["opened_new"]),
+                                0.0, 0.0, round(job.total_s, 6)])
+        return end
+
+    if sync:
+        # ── Synchronous rounds on the simulated clock ──────────────────────────
+        # Each round: select vehicles, route each on arrival, train them in parallel with the same
+        # model; the round ends when its slowest job does (simulated time); evaluations due before
+        # that see the state before the round; then the round's uploads are averaged. A round that
+        # could not finish within the budget is not started.
+        now = 0.0
+        while scheduler.has_available():
+            end = sync_round(now)
+            if end is None:
+                break
+            now = end
+        run_due(budget)
+        end_clock = budget
+    elif simulated:
         # ── Discrete-event loop: always apply the job with the earliest simulated finish ──
         # Ray keeps training every in-flight job in parallel; the runner waits for the one that
         # finishes first in simulated time, applies it, and dispatches the next vehicle at that

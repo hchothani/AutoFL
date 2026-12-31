@@ -66,6 +66,8 @@ def test_parse_cli_finds_experiment_with_or_without_extension():
     ("client.simulate_delay=true", "system model"),
     ("client.learning_rate=0.1", "client.optimizer.lr"),
     ("latency.enabled=true", "system.*"),
+    ("synchronous.num_rounds=5", "asynchronous.budget"),
+    ("server.num_rounds=5", "asynchronous.budget"),
 ])
 def test_legacy_cli_keys_are_rejected_with_pointer(override, replacement):
     with pytest.raises(ConfigError) as e:

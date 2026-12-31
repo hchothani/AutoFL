@@ -15,7 +15,7 @@ for mode in $MODES; do
     python -u main.py mode=async "${COMMON[@]}" asynchronous.budget=60 \
       asynchronous.eval_every=15 asynchronous.max_workers=2
   else
-    python -u main.py mode=sync "${COMMON[@]}" synchronous.num_rounds=2
+    python -u main.py mode=sync "${COMMON[@]}" asynchronous.budget=60 asynchronous.eval_every=15 asynchronous.max_workers=2
   fi
 done
 

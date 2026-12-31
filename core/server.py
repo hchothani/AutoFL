@@ -52,6 +52,7 @@ class RSUServer:
         self.update_count = 0                       # uploads that updated the model
         self.empty_jobs = 0                         # jobs of vehicles with no data (no update)
         self.staleness_unit = cfg.asynchronous.staleness
+        self.sample_weighting = bool(cfg.aggregation.sample_weighting)   # sync rounds: FedAvg weights
         self.base_version = 0                       # updates mixed into the shared base
         self.adapter_version: Dict[int, int] = {}   # context -> updates mixed into its adapter
         self.dispatch_version: Dict[int, Tuple[int, Dict[int, int]]] = {}  # vehicle -> versions at dispatch
@@ -106,9 +107,39 @@ class RSUServer:
         return (float(self.base_version - base_v),
                 float(self.adapter_version.get(context, 0) - adapter_v.get(context, 0)))
 
+    def _identify(self, vehicle: int, fit_res, label: int) -> Optional[Tuple[int, Optional[float], bool]]:
+        """Context of an upload: the one chosen on arrival (signature) or, legacy, from the
+        upload's prototype. None for a vehicle with no data (counted as an empty job). Call under lock."""
+        dist, is_new = None, False
+        if self.on_arrival:
+            if vehicle not in self.in_flight:
+                raise RuntimeError(f"Upload from vehicle {vehicle} without an arrival (dispatch) record")
+            job = self.in_flight.pop(vehicle)
+            if job is None:  # vehicle had no data: no update
+                self.dispatch_version.pop(vehicle, None)
+                self.empty_jobs += 1
+                return None
+            context, dist, is_new = job
+            context = self.contexts.resolve(context)
+            self.contexts.record(context, label, dist, is_new)
+            self.warm_start.pop(context, None)
+        elif fit_res.num_examples == 0:  # legacy path, vehicle had no data: no update
+            self.dispatch_version.pop(vehicle, None)
+            self.empty_jobs += 1
+            return None
+        elif fit_res.metrics.get("prototype") is not None:
+            proto = np.array(json.loads(fit_res.metrics["prototype"]), dtype=np.float32)
+            context, dist, is_new = self.contexts.assign(proto)
+            self._log_assignment(vehicle, context, dist, is_new)
+            self.vehicle_context[vehicle] = context
+            self.contexts.record(context, label, dist, is_new)
+        else:
+            context = self.vehicle_context.get(vehicle, self.adapters.default_context())
+        return context, dist, is_new
+
     def handle_update(self, vehicle: int, fit_res, phase: int, elapsed: Optional[float] = None,
                       staleness: Optional[float] = None, truth: Optional[int] = None) -> int:
-        """Applies one vehicle upload. Returns the context it was assigned to.
+        """Applies one vehicle upload (asynchronous). Returns the context it was assigned to.
 
         phase: the phase (position in the stream) the job trained in; sets the sample weighting.
         truth: its true context (scenario.schedule[phase]), recorded for scoring only; default phase.
@@ -116,35 +147,13 @@ class RSUServer:
         staleness: explicit staleness for base and adapter (overrides asynchronous.staleness;
         used by tests and the equivalence reference)."""
         label = phase if truth is None else int(truth)
-        proto_str = fit_res.metrics.get("prototype", None)
         with self.lock:
-            dist, is_new = None, False
             # 1. Context identification
-            if self.on_arrival:
-                if vehicle not in self.in_flight:
-                    raise RuntimeError(f"Upload from vehicle {vehicle} without an arrival (dispatch) record")
-                job = self.in_flight.pop(vehicle)
-                if job is None:  # vehicle had no data: no update
-                    self.dispatch_version.pop(vehicle, None)
-                    self.empty_jobs += 1
-                    self.last_upload = {"context": -1, "empty": True}
-                    return -1
-                context, dist, is_new = job
-                context = self.contexts.resolve(context)
-                self.contexts.record(context, label, dist, is_new)
-                self.warm_start.pop(context, None)
-            elif fit_res.num_examples == 0:  # legacy path, vehicle had no data: no update
-                self.dispatch_version.pop(vehicle, None)
-                self.empty_jobs += 1
+            ident = self._identify(vehicle, fit_res, label)
+            if ident is None:
                 self.last_upload = {"context": -1, "empty": True}
                 return -1
-            elif proto_str is not None:
-                context, dist, is_new = self.contexts.assign(np.array(json.loads(proto_str), dtype=np.float32))
-                self._log_assignment(vehicle, context, dist, is_new)
-                self.vehicle_context[vehicle] = context
-                self.contexts.record(context, label, dist, is_new)
-            else:
-                context = self.vehicle_context.get(vehicle, self.adapters.default_context())
+            context, dist, is_new = ident
 
             # 2-4. Split, mix into base, mix into adapter
             if staleness is not None:
@@ -167,6 +176,44 @@ class RSUServer:
                 print(f"  [Weight Shift] Vehicle {vehicle} | Base: {base_shift:.4f} | LoRA {context}: {shift}")
             self.update_count += 1
         return context
+
+    def aggregate_round(self, uploads: List[Tuple[int, object, int, Optional[int]]]) -> List[Dict]:
+        """Applies one synchronous round: uploads = [(vehicle, fit_res, phase, truth)], all
+        dispatched with the same model version. FedAvg: the shared base becomes the (sample-)
+        weighted mean of every participant's base; each context's adapter becomes the weighted
+        mean of the adapters of the participants routed to it (a new context starts from that
+        mean); contexts with no participant keep theirs. Staleness is 0 by construction.
+        Returns one record per upload, in input order (as last_upload; empty jobs included)."""
+        with self.lock:
+            records, bases, base_w = [], [], []
+            by_context: Dict[int, Tuple[List, List]] = {}
+            for vehicle, fit_res, phase, truth in uploads:
+                ident = self._identify(vehicle, fit_res, phase if truth is None else int(truth))
+                if ident is None:
+                    records.append({"context": -1, "empty": True})
+                    continue
+                context, dist, is_new = ident
+                self.dispatch_version.pop(vehicle, None)
+                inc_base, inc_adapter = self.adapters.split(parameters_to_ndarrays(fit_res.parameters))
+                w = float(fit_res.num_examples) if self.sample_weighting else 1.0
+                bases.append(inc_base); base_w.append(w)
+                if self.adapters.has_adapters:
+                    by_context.setdefault(context, ([], []))
+                    by_context[context][0].append(inc_adapter); by_context[context][1].append(w)
+                records.append({"context": context, "stat": dist, "opened_new": bool(is_new),
+                                "staleness_base": 0.0, "staleness_adapter": 0.0})
+            if bases:
+                base_shift = self.adapters.set_base_mean(bases, base_w)
+                self.base_version += 1
+                for context, (arrays, ws) in by_context.items():
+                    self.adapters.set_adapter_mean(context, arrays, ws)
+                    self.adapter_version[context] = self.adapter_version.get(context, 0) + 1
+                self.update_count += len(bases)
+                if self.verbose:
+                    print(f"  [Round] {len(bases)} uploads | Base shift: {base_shift:.4f} | adapters of contexts "
+                          f"{sorted(by_context)}")
+            self.last_upload = records[-1] if records else {}
+            return records
 
     # ── per dispatch ───────────────────────────────────────────────────────────
 

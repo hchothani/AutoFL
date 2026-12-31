@@ -125,3 +125,32 @@ class AdapterBank:
                 self.adapters[context], ndarrays_to_parameters(inc_adapter), staleness, num_examples
             )
         return l1_shift(old, parameters_to_ndarrays(self.adapters[context]))
+
+    # ── synchronous rounds (FedAvg) ────────────────────────────────────────────
+
+    def weighted_mean(self, arrays: List[List[np.ndarray]], weights: List[float],
+                      lora_product: bool = False) -> List[np.ndarray]:
+        """Weighted mean of several weight lists, as a running mix (m_i = mix(m_{i-1}, x_i,
+        w_i / sum_{j<=i} w_j)): exact for element-wise averaging; with lora_product, LoRA pairs
+        are mixed as products (re-factored at each step, like the asynchronous path).
+        Non-floating arrays (counters) take the last value."""
+        pairs = self.lora_pairs if lora_product else []
+        out, total = [a.copy() for a in arrays[0]], float(weights[0])
+        for x, w in zip(arrays[1:], weights[1:]):
+            total += float(w)
+            out = mix_lora_product(out, x, float(w) / total if total > 0 else 0.0, pairs)
+        return out
+
+    def set_base_mean(self, bases: List[List[np.ndarray]], weights: List[float]) -> float:
+        old = parameters_to_ndarrays(self.base)
+        self.base = ndarrays_to_parameters(self.weighted_mean(bases, weights))
+        return l1_shift(old, parameters_to_ndarrays(self.base))
+
+    def set_adapter_mean(self, context: int, adapters: List[List[np.ndarray]], weights: List[float]) -> None:
+        """Adapter `context` = weighted mean of this round's adapters routed to it (created if new)."""
+        if not self.has_adapters:
+            return
+        if context not in self.adapters:
+            self.adapter_strategies[context] = self.factory(1, self.adapter_alpha)
+        self.adapters[context] = ndarrays_to_parameters(
+            self.weighted_mean(adapters, weights, lora_product=bool(self.lora_pairs)))

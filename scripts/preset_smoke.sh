@@ -13,7 +13,7 @@ for p in $PRESETS; do
   echo "=== $p $(date +%H:%M:%S)"
   python -u main.py --config-path $(dirname $CFG) --config-name $(basename $CFG .yaml) --preset $p \
     wb.project=autofl-hdev-test wb.group=$GROUP asynchronous.budget=$SECS \
-    asynchronous.eval_every=30 synchronous.num_rounds=5 ${EXTRA:-} > logs/$GROUP/$p.log 2>&1
+    asynchronous.eval_every=30 ${EXTRA:-} > logs/$GROUP/$p.log 2>&1
   grep -E "\[Final\] eval/accuracy|Traceback|Error" logs/$GROUP/$p.log | head -3
 done
 echo "SMOKE_DONE $GROUP"

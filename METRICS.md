@@ -1,8 +1,9 @@
 # What a run records
 
 This file explains every number a run produces: where it is stored, what it means, how it is
-computed, and how to read it. The keys are identical in the async and sync runners
-(`utils/run_log.py`, `utils/cl_metrics.py`).
+computed, and how to read it. Async and sync runs share one runner (`runners/simulation.py`), so
+every key, file and evaluation below is the same in both modes (`utils/run_log.py`,
+`utils/cl_metrics.py`).
 
 **Words used throughout**
 - **Phase:** one stage of the continual-learning stream (simulated as a class-incremental phase:
@@ -38,10 +39,10 @@ true contexts; they are used only for scoring.
 | `.../metrics.csv` | One row per evaluation (`step` 0 = before any training; the last row is the final evaluation), one column per key below. Rewritten after every evaluation, so it is usable while a run is going. |
 | `.../results.yaml` | The final evaluation: every key below prefixed with `final/`. |
 | `.../accuracy_matrix.csv` | The accuracy matrix of every evaluation mode (see "Continual learning"). Columns `mode`, `after_phase`, `phase_0` ... `phase_<K-1>`, one per true context. |
-| `.../context_phase_assignments.csv` | Async only. Training uploads per context (rows) and phase (columns). |
-| `.../routing_test_vehicles.csv` | Async only, routed evaluation, final state. One row per test vehicle: `phase`, `vehicle`, `size` (samples), `routed` (context it was sent to), `hit`, `strict_hit` (see "Routing"; -1 = phase not trained yet), `stat` (t² or cosine distance to the routed context), `margin` (gap to the runner-up), `accuracy`. |
-| `.../upload_log.csv` | Async only. One row per training upload (vehicles with no data have none), in the order applied: `upload` (count), `sim_time` (clock seconds), `wall_time` (real seconds, evaluation excluded), `vehicle`, `phase`, `true_context`, `context`, `stat` (to the nearest existing context at arrival; empty for the very first), `opened_new`, `staleness_base`, `staleness_adapter`, `job_s` (the job's duration in the system model). |
-| `.../system.json` | Async only. The system model of the run: the measured per-sample cost profile, `system.*` settings, each vehicle's slowdown factor, payload bytes. |
+| `.../context_phase_assignments.csv` | Training uploads per context (rows) and phase (columns). |
+| `.../routing_test_vehicles.csv` | routed evaluation, final state. One row per test vehicle: `phase`, `vehicle`, `size` (samples), `routed` (context it was sent to), `hit`, `strict_hit` (see "Routing"; -1 = phase not trained yet), `stat` (t² or cosine distance to the routed context), `margin` (gap to the runner-up), `accuracy`. |
+| `.../upload_log.csv` | One row per training upload (vehicles with no data have none), in the order applied: `upload` (count), `sim_time` (clock seconds), `wall_time` (real seconds, evaluation excluded), `vehicle`, `phase`, `true_context`, `context`, `stat` (to the nearest existing context at arrival; empty for the very first), `opened_new`, `staleness_base`, `staleness_adapter`, `job_s` (the job's duration in the system model). Sync: a round's uploads share its end time and have staleness 0. |
+| `.../system.json` | The system model of the run: the measured per-sample cost profile, `system.*` settings, each vehicle's slowdown factor, payload bytes. |
 | `wandb/run-<date>-<id>/` | W&B's local copy of the run (gitignored). Kept even when offline (`wb.mode=offline`, sync later with `wandb sync`). |
 | W&B `<wb.entity>/<wb.project>`, group `wb.group` | The same keys as `metrics.csv` (x-axis: `step` = evaluation index; use `train/sim_time` as x-axis for time plots); `final/*` in the run summary; three tables logged once at the end: `context/assignments`, `routing/test_vehicles`, `cl/accuracy_matrix`. |
 
@@ -51,7 +52,9 @@ true contexts; they are used only for scoring.
   phase (in the simulated clock: the instant before the next phase starts; in the wall clock: the
   first moment after the boundary is crossed). The last phase ends with the run, so the final
   evaluation is the end of the last phase. Evaluation time is never charged to training.
-- **Sync:** after every round; a phase ends after its last round.
+- **Sync:** at the same clock times as async (every `asynchronous.eval_every` seconds and every
+  phase end), on the simulated clock. The state only changes when a round ends, so an evaluation
+  due during a round sees the state before that round.
 - Every evaluation uses each phase's full test set.
 
 ## Evaluation modes (`<mode>` in the keys below)
@@ -67,15 +70,15 @@ model" first needs an answer to *which context's model handles this test data?*
   that phase p's *training* uploads went to. This uses the true phase of the test data, which a real
   RSU never knows. If a phase's uploads went to several contexts, their predictions are combined
   (`eval.oracle_ensemble`: `l2` = average of L2-normalised logits).
-- **`global`** (methods with a single model, e.g. sync FedAvg). No choice to make: the one model.
+- **`global`** (methods with a single model, e.g. FedAvg). No choice to make: the one model.
 
 **How to read routed vs oracle:** if both are equal, routing loses nothing. If routed is lower,
 either routing sent test vehicles to the wrong context (see `routing/*`), or the right phase is
 spread over several small contexts and a single one of them is weaker than their ensemble.
 
 Before predicting, every test vehicle (and the oracle evaluation) re-estimates BatchNorm statistics
-on its own unlabelled data when `client.bn_recalibration=arrival`, as a training vehicle does. The
-sync runner's central evaluation does not do this yet (roadmap step 8).
+on its own unlabelled data when `client.bn_recalibration=arrival`, as a training vehicle does
+(both modes, every method).
 
 ## Classification: `eval/*` (every evaluation)
 
@@ -145,7 +148,7 @@ predictions were. Only phases the RSU has already trained on are scored.
   or phases are split. Check `context/purity` and `context/per_phase_mean` to tell which.
 - Both low: routing is wrong.
 
-## Context quality: `context/*` (async, every evaluation)
+## Context quality: `context/*` (every evaluation)
 
 Computed from the context × true-context table of training uploads (`context_phase_assignments.csv`;
 its columns are true contexts). "Phase" below means true context. Labels are used only here, for
@@ -180,16 +183,15 @@ From the system model (step 5): real payload sizes, counted when sent.
 
 | Key | Meaning |
 |---|---|
-| `train/loss` | Mean local training loss of the vehicles that uploaded since the last evaluation (sync: the last round, weighted by samples). Low = vehicles fit their own data; says nothing about the shared model. |
+| `train/loss` | Mean local training loss of the vehicles that uploaded since the last evaluation. Low = vehicles fit their own data; says nothing about the shared model. |
 | `train/uploads` | Uploads applied so far (updates to the model). Jobs of vehicles with no data are not uploads. |
 | `train/empty_jobs` | Jobs of vehicles that held no data in their phase (extreme non-iid: small α, many vehicles). Each takes only the time of a 4-byte report and changes nothing; 0 in most settings. |
-| `train/sim_time` | Clock seconds of training so far: simulated seconds (`clock=simulated`), or real seconds × `system.compute_scale` (`clock=wall`). Sync: simulated time, each round as long as its slowest vehicle's job. Use it as the x-axis to compare methods in time. |
+| `train/sim_time` | Clock seconds of training so far: simulated seconds (`clock=simulated`), or real seconds × `system.compute_scale` (`clock=wall`). Sync: each round lasts as long as its slowest vehicle's job (the next round starts then). Use it as the x-axis to compare methods in time. |
 | `train/wall_time` | Real seconds of training so far (evaluation excluded). Machine- and load-dependent; for reference only. |
-| `train/staleness_base_mean` | Async: mean staleness of the uploads since the last evaluation for the shared base. With `asynchronous.staleness=versions`: how many base updates happened between the vehicle receiving its model and its upload arriving. With 5 vehicles in flight it settles near 4. Feeds the FedAsync weight (staleness + 1)^-0.5. |
+| `train/staleness_base_mean` | Mean staleness of the uploads since the last evaluation for the shared base. With `asynchronous.staleness=versions`: how many base updates happened between the vehicle receiving its model and its upload arriving. With 5 vehicles in flight it settles near 4. Feeds the FedAsync weight (staleness + 1)^-0.5. |
 | `train/staleness_adapter_mean` | The same for the adapter the upload was mixed into: updates **to that context's adapter** since dispatch. Lower than base staleness when several contexts are active, because other contexts' uploads do not touch it. |
 | `train/phase` | The newest phase a vehicle has been dispatched in. |
-| `train/round` | Sync only: the round. |
-| `eval/time_s` | Async only: how long this evaluation took in real seconds (not charged to training). |
+| `eval/time_s` | How long this evaluation took in real seconds (not charged to training). |
 
 ## Final evaluation: `final/*`
 
@@ -198,8 +200,7 @@ phase, so it adds the last row of the accuracy matrix (and the last row of `metr
 above is stored with a `final/` prefix in `results.yaml` and in the W&B run summary (e.g.
 `final/eval/accuracy`, `final/cl/acc`), except `avg_seen_acc`: at the end of a run it is exactly
 `cl/<mode>/acc`, so only the latter is kept.
-The sync runner's final evaluation is its last round's. Async finals also carry
-`train/staleness_{base,adapter}_{mean,max}` over the whole run.
+Finals also carry `train/staleness_{base,adapter}_{mean,max}` over the whole run (always 0 in sync).
 
 ## Keys that repeat another on purpose
 

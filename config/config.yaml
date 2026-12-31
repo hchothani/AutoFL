@@ -58,9 +58,8 @@ system:                  # vehicle hardware + network (both clocks, and the sync
   profile: cache         # cache: reuse the stored per-sample cost profile (.cache/cost_profiles.json) | fresh
   profile_batches: 10    # timed batches per cost measurement
 
-synchronous:
-  num_rounds: 10         # split evenly across phases
-  fraction_fit: 1.0
+synchronous:            # mode=sync: rounds on the simulated clock for asynchronous.budget seconds
+  fraction_fit: 1.0      # vehicles per round = max(fraction_fit x num_vehicles, min_fit)
   min_fit: null          # null = scenario.num_vehicles
 
 aggregation:

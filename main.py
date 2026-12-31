@@ -31,8 +31,7 @@ from utils.logger import generate_run_name
 from utils.run_log import capture_output
 from utils.model_factory import get_model_fn
 from utils.seeding import seed_everything
-from runners.async_runner import run_async_simulation
-from runners.sync_runner import run_sync_simulation
+from runners.simulation import run_simulation
 
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
@@ -72,7 +71,6 @@ def main():
     seed_everything(cfg.seed, cfg.deterministic)
     cfg.runtime.git_commit, cfg.runtime.git_dirty = git_state()
 
-    is_async = cfg.mode == "async"
     num_phases = cfg.scenario.num_phases
     if num_phases > 1:
         print(f"\n[Continual Learning] ENABLED: Operating in Phase-Wise FCL Mode ({num_phases})")
@@ -125,12 +123,11 @@ def main():
     if cfg.mode == "async":
         print(f"[Clock] {cfg.asynchronous.clock} | budget {cfg.asynchronous.budget:g}s | "
               f"staleness in {cfg.asynchronous.staleness}")
-    if cfg.mode == "sync":
-        print("[Method] mode=sync runs Flower FedAvg on the whole model: context, adapters, base/adapter mixing "
-              "and scheduler settings are not used by the sync runner yet (roadmap step 8).")
+    else:
+        print(f"[Clock] simulated | budget {cfg.asynchronous.budget:g}s | synchronous rounds (FedAvg)")
 
-    # Context threshold: a fixed number, used only by the cosine rule (and the sync runner's context log)
-    if cfg.context.enabled and (cfg.context.rule == "cosine" or cfg.mode == "sync"):
+    # Context threshold: a fixed number, used only by the cosine rule
+    if cfg.context.enabled and cfg.context.rule == "cosine":
         print(f"[Context] signature={cfg.context.signature} rule=cosine threshold={cfg.context.threshold}")
     elif cfg.context.enabled:
         print(f"[Context] signature={cfg.context.signature} rule={cfg.context.rule} k={cfg.context.k} "
@@ -174,12 +171,8 @@ def main():
         wandb_enabled=wandb_enabled,
         run_dir=run_dir,
     )
-    if is_async:
-        print("\n[Router] Launching Asynchronous Simulation")
-        results = run_async_simulation(**runner_args)
-    else:
-        print("\n[Router] Launching Synchronous Simulation...")
-        results = run_sync_simulation(**runner_args)
+    print(f"\n[Router] Launching {'Asynchronous' if cfg.mode == 'async' else 'Synchronous'} Simulation")
+    results = run_simulation(**runner_args)
 
     # Final evaluation (final/* keys, see METRICS.md), unfiltered
     results = {k: (float(v) if isinstance(v, (int, float)) else v) for k, v in results.items()}

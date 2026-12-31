@@ -213,7 +213,7 @@ def test_label_aware_is_off_by_default_and_flaggable():
     on = load_config(None, None, None, ["label_aware"])
     assert on.context.label_aware.enabled and "labelaware" in generate_run_name(on)
     for bad in (["context.rule=cosine"], ["context.enabled=false"], ["context.signature=trained"],
-                ["context.label_aware.min_class_count=1"], ["mode=sync"]):
+                ["context.label_aware.min_class_count=1"]):
         with pytest.raises(ConfigError, match="label_aware"):
             load_config(None, None, ["context.label_aware.enabled=true", *bad])
 

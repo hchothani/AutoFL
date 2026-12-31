@@ -1,0 +1,4 @@
+# Synchronous counterpart of the full method: the same vehicles, signatures, routing, local training,
+# base/adapter split and evaluation, but in FedAvg rounds (every round's uploads averaged together;
+# adapters per context) instead of asynchronous FedAsync mixing. Combine: sync,no_context; sync,label_aware.
+mode: sync
