@@ -126,6 +126,9 @@ def test_upload_without_arrival_is_rejected_and_empty_vehicles_do_nothing():
     assert _upload(server, 3, 0, 1.0) == -1
     assert all(np.array_equal(a, b) for a, b in zip(before, parameters_to_ndarrays(server.adapters.base)))
     assert len(server.contexts) == 0
+    # counted as an empty job, not an upload; bumps no version
+    assert server.update_count == 0 and server.empty_jobs == 1 and server.base_version == 0
+    assert server.last_upload == {"context": -1, "empty": True}
 
 
 # ── evaluator: test vehicles routed by signature ─────────────────────────────

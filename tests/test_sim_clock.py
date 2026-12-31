@@ -49,6 +49,14 @@ def test_no_signature_and_no_recalibration_cost_nothing():
     assert job.signature_s == 0.0 and job.compute_s == pytest.approx(1e-3 * 1000 * 3)
 
 
+def test_vehicle_without_data_moves_no_model():
+    """A vehicle with no data in its phase sends only a 4-byte report: no download, training or upload."""
+    job = _model(_sys(speed_spread=0.5)).job(vehicle=1, phase=0, samples=0, extra_signature_bytes=676)
+    assert job.bytes_down == 0 and job.bytes_up == sim_clock.EMPTY_REPORT_BYTES
+    assert job.down_s == job.compute_s == job.up_s == 0.0
+    assert job.total_s == pytest.approx(0.01 + 4 * 8 / 40e6)
+
+
 def test_slowdown_is_seeded_lognormal_and_scales_compute_only():
     a, b = _model(_sys(speed_spread=0.5), n=50, seed=7), _model(_sys(speed_spread=0.5), n=50, seed=7)
     assert np.array_equal(a.slowdown, b.slowdown)

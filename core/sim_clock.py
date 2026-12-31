@@ -150,6 +150,9 @@ def load_or_profile(cfg, model_fn: Callable, loader, device: torch.device,
     return prof
 
 
+EMPTY_REPORT_BYTES = 4   # a vehicle with no data reports a count of zero (float32)
+
+
 def payload_bytes(arrays: List[np.ndarray]) -> int:
     return int(sum(a.nbytes for a in arrays))
 
@@ -181,6 +184,12 @@ class SystemModel:
     def job(self, vehicle: int, phase: int, samples: int, extra_signature_bytes: int = 0) -> Job:
         """extra_signature_bytes: per-job signature payload beyond mean + variance (label-aware
         mode: per-class statistics, which depend on the classes the vehicle holds)."""
+        if samples <= 0:
+            # A vehicle with no data in this phase only reports "nothing to contribute" (one float32
+            # count): no model download, no training, no model upload.
+            return Job(vehicle=vehicle, phase=phase, samples=0,
+                       signature_s=self.transfer_s(EMPTY_REPORT_BYTES, self.cfg.bandwidth_up_mbps),
+                       down_s=0.0, compute_s=0.0, up_s=0.0, bytes_down=0, bytes_up=EMPTY_REPORT_BYTES)
         f = float(self.slowdown[vehicle]) * float(self.cfg.compute_scale)
         p = self.profile
         sig_bytes = self.signature_bytes + int(extra_signature_bytes)

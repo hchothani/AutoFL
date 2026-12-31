@@ -40,7 +40,7 @@ true contexts; they are used only for scoring.
 | `.../accuracy_matrix.csv` | The accuracy matrix of every evaluation mode (see "Continual learning"). Columns `mode`, `after_phase`, `phase_0` ... `phase_<K-1>`, one per true context. |
 | `.../context_phase_assignments.csv` | Async only. Training uploads per context (rows) and phase (columns). |
 | `.../routing_test_vehicles.csv` | Async only, routed evaluation, final state. One row per test vehicle: `phase`, `vehicle`, `size` (samples), `routed` (context it was sent to), `hit`, `strict_hit` (see "Routing"; -1 = phase not trained yet), `stat` (t² or cosine distance to the routed context), `margin` (gap to the runner-up), `accuracy`. |
-| `.../upload_log.csv` | Async only. One row per training upload, in the order applied: `upload` (count), `sim_time` (clock seconds), `wall_time` (real seconds, evaluation excluded), `vehicle`, `phase`, `true_context`, `context`, `stat` (to the nearest existing context at arrival; empty for the very first), `opened_new`, `staleness_base`, `staleness_adapter`, `job_s` (the job's duration in the system model). |
+| `.../upload_log.csv` | Async only. One row per training upload (vehicles with no data have none), in the order applied: `upload` (count), `sim_time` (clock seconds), `wall_time` (real seconds, evaluation excluded), `vehicle`, `phase`, `true_context`, `context`, `stat` (to the nearest existing context at arrival; empty for the very first), `opened_new`, `staleness_base`, `staleness_adapter`, `job_s` (the job's duration in the system model). |
 | `.../system.json` | Async only. The system model of the run: the measured per-sample cost profile, `system.*` settings, each vehicle's slowdown factor, payload bytes. |
 | `wandb/run-<date>-<id>/` | W&B's local copy of the run (gitignored). Kept even when offline (`wb.mode=offline`, sync later with `wandb sync`). |
 | W&B `<wb.entity>/<wb.project>`, group `wb.group` | The same keys as `metrics.csv` (x-axis: `step` = evaluation index; use `train/sim_time` as x-axis for time plots); `final/*` in the run summary; three tables logged once at the end: `context/assignments`, `routing/test_vehicles`, `cl/accuracy_matrix`. |
@@ -172,8 +172,8 @@ From the system model (step 5): real payload sizes, counted when sent.
 
 | Key | Meaning |
 |---|---|
-| `comm/bytes_down` | Bytes sent to vehicles so far: one model (shared base + adapter) per dispatched job. |
-| `comm/bytes_up` | Bytes received so far: one trained model per applied upload, plus its signature (672 B). |
+| `comm/bytes_down` | Bytes sent to vehicles so far: one model (shared base + adapter) per dispatched job with data. A vehicle with no data in its phase downloads nothing. |
+| `comm/bytes_up` | Bytes received so far: one trained model per applied upload, plus its signature (672 B; label-aware mode: plus 676 B per reported class). A vehicle with no data sends only a 4-byte "no data" report. |
 | `comm/mb_per_upload` | (bytes_down + bytes_up) / uploads, in MB. The cost of one useful update. ResNet-18 ≈ 92 MB (46 MB each way, the whole model, because the base is trained too). Jobs still in flight at the end were downloaded but never uploaded, which raises it slightly. |
 
 ## Training: `train/*` (every evaluation)
@@ -181,7 +181,8 @@ From the system model (step 5): real payload sizes, counted when sent.
 | Key | Meaning |
 |---|---|
 | `train/loss` | Mean local training loss of the vehicles that uploaded since the last evaluation (sync: the last round, weighted by samples). Low = vehicles fit their own data; says nothing about the shared model. |
-| `train/uploads` | Uploads applied so far. |
+| `train/uploads` | Uploads applied so far (updates to the model). Jobs of vehicles with no data are not uploads. |
+| `train/empty_jobs` | Jobs of vehicles that held no data in their phase (extreme non-iid: small α, many vehicles). Each takes only the time of a 4-byte report and changes nothing; 0 in most settings. |
 | `train/sim_time` | Clock seconds of training so far: simulated seconds (`clock=simulated`), or real seconds × `system.compute_scale` (`clock=wall`). Sync: simulated time, each round as long as its slowest vehicle's job. Use it as the x-axis to compare methods in time. |
 | `train/wall_time` | Real seconds of training so far (evaluation excluded). Machine- and load-dependent; for reference only. |
 | `train/staleness_base_mean` | Async: mean staleness of the uploads since the last evaluation for the shared base. With `asynchronous.staleness=versions`: how many base updates happened between the vehicle receiving its model and its upload arriving. With 5 vehicles in flight it settles near 4. Feeds the FedAsync weight (staleness + 1)^-0.5. |

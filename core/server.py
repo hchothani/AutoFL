@@ -49,7 +49,8 @@ class RSUServer:
         self.phase_total_samples = list(phase_total_samples)
         self.verbose = verbose
         self.lock = Lock()
-        self.update_count = 0
+        self.update_count = 0                       # uploads that updated the model
+        self.empty_jobs = 0                         # jobs of vehicles with no data (no update)
         self.staleness_unit = cfg.asynchronous.staleness
         self.base_version = 0                       # updates mixed into the shared base
         self.adapter_version: Dict[int, int] = {}   # context -> updates mixed into its adapter
@@ -125,8 +126,8 @@ class RSUServer:
                 job = self.in_flight.pop(vehicle)
                 if job is None:  # vehicle had no data: no update
                     self.dispatch_version.pop(vehicle, None)
-                    self.update_count += 1
-                    self.last_upload = {"context": -1}
+                    self.empty_jobs += 1
+                    self.last_upload = {"context": -1, "empty": True}
                     return -1
                 context, dist, is_new = job
                 context = self.contexts.resolve(context)
@@ -134,8 +135,8 @@ class RSUServer:
                 self.warm_start.pop(context, None)
             elif fit_res.num_examples == 0:  # legacy path, vehicle had no data: no update
                 self.dispatch_version.pop(vehicle, None)
-                self.update_count += 1
-                self.last_upload = {"context": -1}
+                self.empty_jobs += 1
+                self.last_upload = {"context": -1, "empty": True}
                 return -1
             elif proto_str is not None:
                 context, dist, is_new = self.contexts.assign(np.array(json.loads(proto_str), dtype=np.float32))

@@ -422,6 +422,11 @@ def run_async_simulation(
             scheduler.release(vehicle, fit_res.num_examples, fit_res.metrics.get("loss", 1.0))
             stats["bytes_up"] += rec["job"].bytes_up
             up = server.last_upload
+            if up.get("empty"):
+                # no data in this phase: no update, not an upload (counted in train/empty_jobs)
+                print(f"[Phase: {returned_phase}] [t={now:.1f}s] Vehicle {vehicle} had no data "
+                      f"(empty job {rec['job'].total_s:.2f}s)")
+                return
             if "loss" in fit_res.metrics:
                 window["loss"].append(float(fit_res.metrics["loss"]))
             if "staleness_base" in up:
@@ -456,6 +461,7 @@ def run_async_simulation(
             row.update(cl_rows(matrices, phase_end, results, evaluator.primary))
         row.update({
             "train/uploads": float(server.update_count),
+            "train/empty_jobs": float(server.empty_jobs),
             "train/sim_time": clock_t,
             "train/wall_time": wall_elapsed(),
             "train/phase": float(current["phase"]),
@@ -494,7 +500,7 @@ def run_async_simulation(
 
     # Evaluation 0: the initial model, before any training
     runlog.log({**eval_rows(evaluator.evaluate(server.snapshot()), evaluator.primary, None, None, n_true),
-                "train/uploads": 0.0, "train/sim_time": 0.0, "train/wall_time": 0.0, "train/phase": 0.0,
+                "train/uploads": 0.0, "train/empty_jobs": 0.0, "train/sim_time": 0.0, "train/wall_time": 0.0, "train/phase": 0.0,
                 "comm/bytes_down": 0.0, "comm/bytes_up": 0.0, **context_row()}, step=0)
 
     # ── Initial dispatch ──────────────────────────────────────────────────────
@@ -574,6 +580,7 @@ def run_async_simulation(
     final_row.update(cl_rows(matrices, current["phase"], final_results, evaluator.primary))
     final_row.update({
         "train/uploads": float(server.update_count),
+        "train/empty_jobs": float(server.empty_jobs),
         "train/sim_time": end_clock,
         "train/wall_time": wall_elapsed(),
         **comm_row(),

@@ -36,6 +36,7 @@ class ContextAwareFedAvg(fl.server.strategy.FedAvg):
         # slowest participating vehicle's job; bytes are summed over participants.
         self.system, self.job_fn = system, job_fn
         self.sim_time, self.bytes_down, self.bytes_up = 0.0, 0, 0
+        self.uploads, self.empty_jobs = 0, 0   # participants with data / with none this phase
         self.log_contexts = log_contexts  # context.enabled=false: plain FedAvg, no context log
         self.last_fit_loss = None         # sample-weighted mean vehicle training loss of the last round
         self.server_context_prototypes = []
@@ -53,6 +54,8 @@ class ContextAwareFedAvg(fl.server.strategy.FedAvg):
             self.sim_time += max(j.total_s for j in jobs)
             self.bytes_down += sum(j.bytes_down for j in jobs)
             self.bytes_up += sum(j.bytes_up for j in jobs)
+        self.empty_jobs += sum(r.num_examples == 0 for _, r in results)
+        self.uploads += sum(r.num_examples > 0 for _, r in results)
         weighted = [(r.metrics["loss"], r.num_examples) for _, r in results if "loss" in r.metrics]
         if weighted:
             self.last_fit_loss = sum(l * n for l, n in weighted) / max(sum(n for _, n in weighted), 1)
@@ -162,11 +165,11 @@ def run_sync_simulation(cfg, model_fn, train_loaders, test_loaders, global_test_
             "train/sim_time": float(strategy.sim_time) if strategy is not None else 0.0,
             "comm/bytes_down": float(strategy.bytes_down) if strategy is not None else 0.0,
             "comm/bytes_up": float(strategy.bytes_up) if strategy is not None else 0.0,
-            **({"comm/mb_per_upload": (strategy.bytes_down + strategy.bytes_up) / 1e6
-                / (server_round * int(num_clients * cfg.synchronous.fraction_fit))}
-               if strategy is not None and server_round > 0 else {}),
+            **({"comm/mb_per_upload": (strategy.bytes_down + strategy.bytes_up) / 1e6 / strategy.uploads}
+               if strategy is not None and strategy.uploads else {}),
             "train/phase": float(current_phase),
-            "train/uploads": float(server_round * int(num_clients * cfg.synchronous.fraction_fit)),
+            "train/uploads": float(strategy.uploads) if strategy is not None else 0.0,
+            "train/empty_jobs": float(strategy.empty_jobs) if strategy is not None else 0.0,
         })
         if server_round > 0 and strategy is not None and strategy.last_fit_loss is not None:
             log_dict["train/loss"] = float(strategy.last_fit_loss)
