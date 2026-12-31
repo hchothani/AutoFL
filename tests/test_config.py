@@ -68,6 +68,8 @@ def test_parse_cli_finds_experiment_with_or_without_extension():
     ("latency.enabled=true", "system.*"),
     ("synchronous.num_rounds=5", "asynchronous.budget"),
     ("server.num_rounds=5", "asynchronous.budget"),
+    ("synchronous.fraction_fit=0.5", "synchronous.vehicles_per_round"),
+    ("synchronous.min_fit=3", "synchronous.vehicles_per_round"),
 ])
 def test_legacy_cli_keys_are_rejected_with_pointer(override, replacement):
     with pytest.raises(ConfigError) as e:
@@ -103,7 +105,7 @@ def test_every_legacy_pattern_is_rejected():
     ("base.mixing_alpha=1.5", "base.mixing_alpha"),
     ("scenario.workload=imagenet", "scenario.workload"),
     ("model.name=vit", "model.name"),
-    ("synchronous.min_fit=99", "synchronous.min_fit"),
+    ("synchronous.vehicles_per_round=99", "synchronous.vehicles_per_round"),
     ("runtime.num_classes=10", "runtime"),
     ("model.init=pretrained", "model.init"),
     ("client.bn_recalibration=always", "client.bn_recalibration"),

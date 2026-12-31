@@ -123,8 +123,9 @@ class SystemCfg:
 class SynchronousCfg:
     # Rounds run on the simulated clock for asynchronous.budget seconds (each round as long as its
     # slowest vehicle's job), so sync and async are compared at equal simulated time.
-    fraction_fit: float = 1.0
-    min_fit: Optional[int] = None        # null = scenario.num_vehicles
+    # Vehicles trained per round. null = asynchronous.max_workers: the RSU serves as many vehicles
+    # at once as in async mode, so the two modes differ only in schedule and aggregation.
+    vehicles_per_round: Optional[int] = None
 
 
 @dataclass
@@ -309,8 +310,10 @@ LEGACY_KEYS: Dict[str, str] = {
     "server.num_clients": "scenario.num_vehicles",
     "server.num_rounds": "removed: a sync run lasts asynchronous.budget simulated seconds, each round as long as its slowest vehicle",
     "synchronous.num_rounds": "removed: a sync run lasts asynchronous.budget simulated seconds, each round as long as its slowest vehicle",
-    "server.fraction_fit": "synchronous.fraction_fit",
-    "server.min_fit": "synchronous.min_fit (null = scenario.num_vehicles)",
+    "server.fraction_fit": "synchronous.vehicles_per_round (null = asynchronous.max_workers: the same RSU capacity as async)",
+    "server.min_fit": "synchronous.vehicles_per_round (null = asynchronous.max_workers: the same RSU capacity as async)",
+    "synchronous.fraction_fit": "synchronous.vehicles_per_round (null = asynchronous.max_workers: the same RSU capacity as async)",
+    "synchronous.min_fit": "synchronous.vehicles_per_round (null = asynchronous.max_workers: the same RSU capacity as async)",
     "server.fraction_eval": _REMOVED,
     "server.min_eval": _REMOVED,
     "server.strategy": _REMOVED,
@@ -596,7 +599,6 @@ def validate(cfg: DictConfig) -> None:
         "base.mixing_alpha": cfg.base.mixing_alpha,
         "adapters.mixing_alpha": cfg.adapters.mixing_alpha,
         "context.prototype.ema": cfg.context.prototype.ema,
-        "synchronous.fraction_fit": cfg.synchronous.fraction_fit,
         "adapters.lora.dropout": cfg.adapters.lora.dropout,
     }
     errors += [f"{k}={v} must be in [0, 1]" for k, v in unit_interval.items() if not 0.0 <= v <= 1.0]
@@ -626,8 +628,9 @@ def validate(cfg: DictConfig) -> None:
         errors.append("scenario.severity must be in 1..5")
     if cfg.system.speed_spread < 0 or cfg.system.latency_s < 0:
         errors.append("system.speed_spread and system.latency_s must be >= 0")
-    if cfg.synchronous.min_fit is not None and not 0 < cfg.synchronous.min_fit <= cfg.scenario.num_vehicles:
-        errors.append("synchronous.min_fit must be in [1, scenario.num_vehicles] (or null)")
+    vpr = cfg.synchronous.vehicles_per_round
+    if vpr is not None and not 0 < vpr <= cfg.scenario.num_vehicles:
+        errors.append("synchronous.vehicles_per_round must be in [1, scenario.num_vehicles] (or null)")
     if cfg.asynchronous.max_workers is not None and cfg.asynchronous.max_workers < 1:
         errors.append("asynchronous.max_workers must be >= 1 (or null)")
     if cfg.mode == "sync" and cfg.asynchronous.clock != "simulated":

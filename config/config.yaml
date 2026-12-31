@@ -59,8 +59,7 @@ system:                  # vehicle hardware + network (both clocks, and the sync
   profile_batches: 10    # timed batches per cost measurement
 
 synchronous:            # mode=sync: rounds on the simulated clock for asynchronous.budget seconds
-  fraction_fit: 1.0      # vehicles per round = max(fraction_fit x num_vehicles, min_fit)
-  min_fit: null          # null = scenario.num_vehicles
+  vehicles_per_round: null   # null = asynchronous.max_workers (same RSU capacity as async)
 
 aggregation:
   strategy: fedasync     # fedasync | asyncfeded | unweighted

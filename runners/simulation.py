@@ -541,8 +541,8 @@ def run_simulation(
             t, phase_end = eval_plan.pop(0)
             log_eval(t, phase_end)
 
-    num_select = min(num_vehicles, max(int(num_vehicles * cfg.synchronous.fraction_fit),
-                                       cfg.synchronous.min_fit or num_vehicles))
+    # vehicles per round = vehicles in flight in async (the RSU's capacity), unless set
+    num_select = min(num_vehicles, cfg.synchronous.vehicles_per_round or max_workers)
     round_counter = [0]
 
     def sync_round(now: float) -> Optional[float]:
