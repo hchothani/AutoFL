@@ -72,3 +72,17 @@ def test_adapter_bank_product_mode_mixes_the_lora_update():
     assert np.allclose(dense(banks["product"][0], banks["product"][1]), (u[:, :2] * s[:2]) @ vt[:2], atol=1e-4)
     assert np.allclose(banks["factors"][0], (1 - w) * old[0] + w * new[0], atol=1e-6)
     assert np.allclose(banks["product"][4], banks["factors"][4], atol=1e-6)
+
+
+def test_product_mixing_of_a_layer_narrower_than_r():
+    """A head with 3 outputs and r = 8: the mixed product is exact (rank <= 3 < r), the factors
+    keep their shapes and the unused components are zero."""
+    rng = np.random.default_rng(3)
+    r = 8
+    mk = lambda: [rng.normal(size=(r, 5)).astype(np.float32), rng.normal(size=(3, r)).astype(np.float32)]
+    old, new = mk(), mk()
+    out = L.mix_lora_product(old, new, 0.3, [(0, 1)])
+    assert out[0].shape == (r, 5) and out[1].shape == (3, r)
+    want = 0.7 * dense(old[0], old[1]) + 0.3 * dense(new[0], new[1])
+    assert np.allclose(dense(out[0], out[1]), want, atol=1e-4)
+    assert np.allclose(out[1][:, 3:], 0) and np.allclose(out[0][3:], 0)

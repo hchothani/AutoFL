@@ -44,7 +44,12 @@ def mix_lora_product(old: List[np.ndarray], new: List[np.ndarray], w: float,
         qb, rb = np.linalg.qr(Bc)
         qa, ra = np.linalg.qr(Ac.T)
         u, s, vt = np.linalg.svd(rb @ ra.T)
-        sq = np.sqrt(s[:r])
-        out[ib] = ((qb @ u[:, :r]) * sq).reshape(b_shape).astype(B0.dtype)
-        out[ia] = (sq[:, None] * (vt[:r] @ qa.T)).reshape(a_shape).astype(A0.dtype)
+        # a layer narrower than r (e.g. a head with fewer classes than r) has fewer than r
+        # components: keep them and pad the factors with zeros (same product, same rank)
+        k = min(r, s.size)
+        sq = np.sqrt(s[:k])
+        Bn = np.zeros((b_shape[0], r)); Bn[:, :k] = (qb @ u[:, :k]) * sq
+        An = np.zeros((r, Ac.shape[1])); An[:k] = sq[:, None] * (vt[:k] @ qa.T)
+        out[ib] = Bn.reshape(b_shape).astype(B0.dtype)
+        out[ia] = An.reshape(a_shape).astype(A0.dtype)
     return out
