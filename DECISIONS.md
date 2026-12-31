@@ -494,6 +494,43 @@ label-aware C5r on CIFAR-10, CIFAR-100 and GTSRB (79 settings; the answer was cl
 crashed the data loader; they now get no loader and contribute nothing (async and sync). Corruptions
 are seeded by the original image index (two vehicles no longer share a noise pattern).
 
+**Step 7b verification** (seed 42, 300 simulated s, eval every 60 s, Dirichlet non-iid; W&B group
+`step7b_label_aware`).
+- Tests: 12 new (`tests/test_label_aware.py`); full suite 515 passed.
+- Default unchanged: an exact repeat of step 7's ResNet-18 recurring class-IL run gives the same
+  upload log (43/43 rows identical except wall time) and routing table (50/50); accuracy 0.8671 vs
+  0.867 (GPU nondeterminism).
+- Bake-off replay with the real `ContextBank` vs the reference rule: identical in 65/73 settings. The
+  rest are vehicles with no class of >= 5 images: the framework falls back to the pooled
+  label-free t² and joins the nearest context; the reference opened a context that never merged.
+  The framework's choice gives 3-6 contexts (purity 0.98-0.99) where the reference gave 6-29 (1.0).
+- Metric audit (every logged metric recomputed from the raw run files): 659 checks, 0 failures on
+  all 13 runs. bytes_up = jobs x (model + signature) + whole per-class records (0.8-28 per job).
+- Default (`full`) vs `label_aware`, recurring schedule [0,1,2,0,1] unless noted:
+
+| Setting | Contexts (default / LA) | Strict hit | Routed acc | Oracle acc | Reuse |
+|---|---|---|---|---|---|
+| ResNet-18 CIFAR-10 class-IL, α 0.5 | 20 / 3 | 0.30 / 1.00 | 0.530 / **0.824** | 0.839 / 0.824 | 0.28 / 1.00 |
+| ResNet-18 CIFAR-10 domain-IL sev 3, α 0.5 | 25 / 3 | 0.04 / 1.00 | 0.579 / **0.738** | 0.699 / 0.738 | 0.00 / 1.00 |
+| ResNet-18 CIFAR-10 class-IL, 20 veh., α 0.1, distinct phases | 14 / 5 (3 merges) | 0.00 / 1.00 | 0.452 / **0.509** | 0.519 / 0.509 | n/a |
+| ResNet-18 CIFAR-100 class-IL, α 0.5 | 25 / 3 | 0.08 / 1.00 | 0.434 / **0.569** | 0.524 / 0.569 | 0.00 / 1.00 |
+| SimpleCNN CIFAR-10 class-IL, α 0.5 | 20 / 3 | 0.40 / 1.00 | 0.530 / **0.618** | 0.643 / 0.618 | 0.41 / 1.00 |
+| SimpleCNN CIFAR-10 domain-IL sev 3, α 0.5 | 25 / 3 | 0.08 / 1.00 | 0.276 / **0.402** | 0.332 / 0.402 | 0.00 / 1.00 |
+
+  Purity 1.0 in every run except default 20-vehicle α 0.1 (0.97). Forgetting at 20 vehicles α 0.1:
+  0.128 default vs 0.000 label-aware.
+- Reading: over-splitting costs 0.06-0.29 routed accuracy, mostly through routing (strict hit
+  0-0.4) and lost reuse of recurring contexts. The label-aware mode recovers exactly one context per
+  true context, routes perfectly, and routed = oracle. Under class-IL the default's *oracle* is
+  0.01-0.03 higher: its oracle ensembles many split adapters, a test-time luxury the routed model
+  cannot use. Under domain-IL and CIFAR-100, pooling the split data into one adapter wins outright.
+- The paper's framing is unchanged: label-free is the default and the main claim; these numbers
+  measure what it costs under non-iid and what the stated privacy trade-off buys back. Multi-seed
+  and the persistent-skew scenario come in step 10.
+- Seen while auditing: a vehicle with no data in its phase still counts as a job (`train/uploads`,
+  a full model download and upload in `comm/*`, a `context = -1` row in the upload log) but
+  updates nothing and bumps no version. 27 of 122 jobs at 20 vehicles α 0.1; none elsewhere. AGENDA 27.
+
 ---
 
 ## Literature weaknesses we address (running list for the related-work and experiments sections)

@@ -105,9 +105,11 @@ Still to decide outside a step: 2 (encoder fairness), 8 (headline metric), 15 (S
 3. **niid over-splitting.** No cross-phase merges, but 15-43 contexts (one per vehicle per phase for
    CIFAR-100, 5 vehicles); routed accuracy trails oracle by up to 0.16. Step 7b bake-off: no
    label-free rule fixes it for class-IL (vehicles of one context differ more than different
-   contexts); the optional label-aware mode does (built, off by default). Remaining: measure the
-   accuracy cost of over-splitting vs the label-aware mode (step 10), and extreme non-iid
-   (alpha 0.1, 20 vehicles), where even the label-aware mode splits (safely). *Step 10.*
+   contexts); the optional label-aware mode does (built, off by default). Step 7b GPU pairs (one
+   seed, 6 settings): over-splitting costs 0.06-0.29 routed accuracy; label-aware gives one context
+   per true context, strict hit 1.0, routed = oracle (DECISIONS, step 7b verification). Remaining:
+   multi-seed cost of over-splitting, the persistent-skew scenario (item 26), and the
+   no-reportable-class fallback (join nearest, the current choice, vs open new). *Step 10.*
 4. **Base mixing rate.** 0.1 was too slow from scratch (E3); not re-checked with pretrained
    weights + BN re-estimation, where it trades plasticity against forgetting. *Step 10 sweep.*
 5. **Warm start of a pending context** (served the nearest existing adapter until its first
@@ -194,6 +196,11 @@ Still to decide outside a step: 2 (encoder fairness), 8 (headline metric), 15 (S
     own. *Step 10: a persistent-skew scenario (sub-contexts with fixed class mixes, test vehicles
     that follow them) where the method should split; the label-aware mode, which ignores the mix
     by design, would merge them: measure the trade-off.*
+27. **Jobs with no data are counted as uploads.** A vehicle with no images in its phase (extreme
+    non-iid, e.g. 27 of 122 jobs at 20 vehicles α 0.1) still adds to `train/uploads`, is charged a
+    full model download and upload in `comm/*`, and logs a `context = -1` row, though it updates
+    nothing. Proposal: such a vehicle sends only an "empty" signature (no model download or
+    upload); count it as `train/empty_jobs`, not as an upload. *Before step 10 (changes metrics).*
 
 ## Planned housekeeping
 18. **Publish-ready repository** (*step 12*, after the experiments so nothing still in use is
