@@ -117,8 +117,9 @@ def test_weighted_mean_is_exact_and_product_mode_mixes_lora_products():
     # product mode: the merged pair's product equals the weighted mean of products when rank allows
     pbank = _server("adapters.lora.aggregation=product").adapters
     assert pbank.lora_pairs
-    ia, ib = pbank.lora_pairs[0]
     ad = parameters_to_ndarrays(pbank.adapters[0])
+    # a pair whose B has at least r rows (product re-factoring needs rank r to fit)
+    ia, ib = next((a, b) for a, b in pbank.lora_pairs if ad[b].shape[0] >= ad[a].shape[0])
     ups = []
     for s in (1.0, 2.0):
         a = [x.copy() for x in ad]
