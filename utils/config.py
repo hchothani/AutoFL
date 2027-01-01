@@ -139,7 +139,12 @@ class StalenessCfg:
 class AggregationCfg:
     strategy: str = "fedasync"           # fedasync | asyncfeded | unweighted
     staleness: StalenessCfg = field(default_factory=StalenessCfg)
-    sample_weighting: bool = True        # scale mixing by n_client / n_phase_total
+    sample_weighting: bool = True        # scale an upload's mixing weight by its amount of data
+    # what the data amount is divided by (async; sync rounds are a sample-weighted mean either way):
+    #   relative:    mean data per vehicle in the phase -> an average vehicle gets weight 1, so the
+    #                mixing rate is the per-upload step of FedAsync whatever the pool size
+    #   phase_total: all of the phase's data in the pool (before the async/sync diagnostic) -> the step shrinks as 1/pool size
+    sample_weight_norm: str = "relative"
 
 
 @dataclass
@@ -374,6 +379,7 @@ CHOICES: Dict[str, tuple] = {
     "scenario.split": ("iid", "niid"),
     "client.optimizer.name": ("sgd",),
     "aggregation.strategy": ("fedasync", "asyncfeded", "unweighted"),
+    "aggregation.sample_weight_norm": ("relative", "phase_total"),
     "scheduler.strategy": ("round_robin", "random", "data_weighted", "loss_weighted"),
     "client.norm_mode": ("frozen", "train"),
     "client.bn_recalibration": ("arrival", "off"),

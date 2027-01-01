@@ -278,6 +278,10 @@ def run_simulation(
         sum(len(loaders[p].dataset) for loaders in train_loaders if loaders[p] is not None)
         for p in range(num_phases)
     ]
+    phase_vehicles = [   # vehicles with data in each phase (relative sample weighting)
+        sum(1 for loaders in train_loaders if loaders[p] is not None and len(loaders[p].dataset) > 0)
+        for p in range(num_phases)
+    ]
 
     def samples(vehicle: int, phase: int) -> int:
         loader = train_loaders[vehicle][phase]
@@ -314,7 +318,7 @@ def run_simulation(
 
     # ── RSU state (method) ────────────────────────────────────────────────────
     global_model = model_fn().to(device)
-    server = RSUServer(cfg, global_model, num_vehicles, phase_total_samples)
+    server = RSUServer(cfg, global_model, num_vehicles, phase_total_samples, phase_vehicles=phase_vehicles)
     scheduler = VehicleScheduler(cfg.scheduler.strategy, num_vehicles, cfg.scheduler.temperature)
     print(f"[Scheduler] Client selection strategy: {cfg.scheduler.strategy}")
 

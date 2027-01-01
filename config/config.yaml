@@ -67,7 +67,8 @@ aggregation:
     enabled: true
     a: 0.5               # fedasync: mixing *= (staleness + 1)^-a (unit: asynchronous.staleness)
     paflm_alpha: 0.5     # asyncfeded staleness base
-  sample_weighting: true # mixing *= n_vehicle / n_phase_total
+  sample_weighting: true # async: mixing *= n_vehicle / reference (sync: sample-weighted mean)
+  sample_weight_norm: relative  # reference: relative = mean data per vehicle in the phase (pool-size free) | phase_total = all the phase's data (before the async/sync diagnostic)
 
 base:
   mixing_alpha: 0.1      # shared backbone: slow

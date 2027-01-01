@@ -230,7 +230,9 @@ class AsynchronousStrategy:
             alpha_coeff *= self.get_staleness_weight_coeff_fedasync_poly(t_diff=t_diff)
         if self.use_sample_weighing:
             alpha_coeff *= self.get_sample_weight_coeff(num_samples)
-        return alpha_coeff
+        # A vehicle with more data than average can push the product past 1 (relative weighting):
+        # cap at 1 = take the upload as is, never overshoot past it
+        return min(alpha_coeff, 1.0)
 
     def aggregate_fedasync(
         self,

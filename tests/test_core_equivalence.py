@@ -58,7 +58,9 @@ class TinyLoraNet(nn.Module):
 
 def make_cfg(overrides):
     # The pre-refactor code is the legacy upload-time path: trained-model prototypes, cosine rule.
-    legacy = ["context.signature=trained", "context.rule=cosine", "context.prototype.compression.enabled=false"]
+    # ... and the weighting of the time: an upload's share of the whole phase's data.
+    legacy = ["context.signature=trained", "context.rule=cosine", "context.prototype.compression.enabled=false",
+              "aggregation.sample_weight_norm=phase_total"]
     cfg = load_config(None, None, [f"scenario.num_phases={NUM_PHASES}", f"scenario.num_vehicles={NUM_VEHICLES}",
                                    *legacy, *overrides])
     return cfg

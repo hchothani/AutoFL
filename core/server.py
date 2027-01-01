@@ -45,8 +45,17 @@ from utils.evaluation import BankSnapshot
 
 
 class RSUServer:
-    def __init__(self, cfg, model, num_vehicles: int, phase_total_samples: List[int], verbose: bool = True):
+    def __init__(self, cfg, model, num_vehicles: int, phase_total_samples: List[int], verbose: bool = True,
+                 phase_vehicles: Optional[List[int]] = None):
         self.phase_total_samples = list(phase_total_samples)
+        # Async sample weighting: mixing *= n_vehicle / reference[phase]
+        #   relative:    reference = mean data per vehicle with data in the phase (an average vehicle: 1)
+        #   phase_total: reference = all of the phase's data (before the async/sync diagnostic)
+        if cfg.aggregation.sample_weight_norm == "relative":
+            counts = list(phase_vehicles) if phase_vehicles is not None else [num_vehicles] * len(self.phase_total_samples)
+            self.sample_reference = [t / max(c, 1) for t, c in zip(self.phase_total_samples, counts)]
+        else:
+            self.sample_reference = list(self.phase_total_samples)
         self.verbose = verbose
         self.lock = Lock()
         self.update_count = 0                       # uploads that updated the model
@@ -71,7 +80,7 @@ class RSUServer:
             strategy_factory=make_strategy_factory(cfg.aggregation, num_vehicles),
             base_alpha=cfg.base.mixing_alpha,
             adapter_alpha=cfg.adapters.mixing_alpha,
-            initial_phase_samples=self.phase_total_samples[0],
+            initial_phase_samples=self.sample_reference[0],
             lora_aggregation=cfg.adapters.lora.aggregation,
             keys=list(state.keys()),
         )
@@ -162,7 +171,7 @@ class RSUServer:
             else:
                 st_base, st_adapter = self._staleness(vehicle, context, elapsed)
             inc_base, inc_adapter = self.adapters.split(parameters_to_ndarrays(fit_res.parameters))
-            phase_samples = self.phase_total_samples[phase]
+            phase_samples = self.sample_reference[phase]
             base_shift = self.adapters.update_base(inc_base, st_base, fit_res.num_examples, phase_samples)
             adapter_shift = self.adapters.update_adapter(context, inc_adapter, st_adapter, fit_res.num_examples, phase_samples)
             self.base_version += 1

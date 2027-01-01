@@ -53,6 +53,9 @@ def generate_run_name(cfg: DictConfig) -> str:
     # Label-aware context identification (off by default) always shows when on
     if OmegaConf.select(cfg, "context.label_aware.enabled"):
         parts.append("labelaware")
+    # Pre-diagnostic async sample weighting (share of the whole phase) always shows
+    if OmegaConf.select(cfg, "mode") == "async" and OmegaConf.select(cfg, "aggregation.sample_weight_norm") == "phase_total":
+        parts.append("sw_phase_total")
     # Non-default clock (simulated is the default) always shows
     if OmegaConf.select(cfg, "mode") == "async" and OmegaConf.select(cfg, "asynchronous.clock") == "wall":
         parts.append("wall")
